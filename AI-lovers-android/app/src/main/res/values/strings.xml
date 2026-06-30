@@ -1,0 +1,144 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AI-lovers</string>
+    
+    <!-- 通用 -->
+    <string name="ok">确定</string>
+    <string name="cancel">取消</string>
+    <string name="confirm">确认</string>
+    <string name="save">保存</string>
+    <string name="delete">删除</string>
+    <string name="loading">加载中…</string>
+    <string name="error_occurred">发生错误</string>
+    <string name="retry">重试</string>
+    <string name="network_error">网络错误，请检查网络连接</string>
+    <string name="server_error">服务器错误，请稍后再试</string>
+    
+    <!-- 登录/注册 -->
+    <string name="login">登录</string>
+    <string name="register">注册</string>
+    <string name="email">邮箱</string>
+    <string name="password">密码</string>
+    <string name="confirm_password">确认密码</string>
+    <string name="nickname">昵称</string>
+    <string name="forgot_password">忘记密码？</string>
+    <string name="login_success">登录成功</string>
+    <string name="register_success">注册成功</string>
+    <string name="login_failed">登录失败</string>
+    <string name="register_failed">注册失败</string>
+    <string name="email_invalid">邮箱格式不正确</string>
+    <string name="password_invalid">密码必须至少包含6个字符</string>
+    <string name="passwords_not_match">两次输入的密码不一致</string>
+    <string name="verification_code">验证码</string>
+    <string name="send_verification_code">发送验证码</string>
+    <string name="resend_verification_code">重新发送</string>
+    <string name="verification_code_sent">验证码已发送</string>
+    
+    <!-- 主页导航 -->
+    <string name="tab_chat">聊天</string>
+    <string name="tab_contacts">联系人</string>
+    <string name="tab_moments">朋友圈</string>
+    <string name="tab_profile">我的</string>
+    
+    <!-- 聊天 -->
+    <string name="new_chat">新对话</string>
+    <string name="search_chat">搜索聊天</string>
+    <string name="type_message">输入消息…</string>
+    <string name="send">发送</string>
+    <string name="image">图片</string>
+    <string name="camera">拍照</string>
+    <string name="video">视频</string>
+    <string name="file">文件</string>
+    <string name="location">位置</string>
+    <string name="voice_message">语音消息</string>
+    <string name="hold_to_talk">按住说话</string>
+    <string name="release_to_send">松开发送</string>
+    <string name="slide_to_cancel">滑动取消</string>
+    <string name="message_copied">消息已复制</string>
+    <string name="delete_message">删除消息</string>
+    <string name="forward_message">转发消息</string>
+    <string name="reply">回复</string>
+    <string name="recall_message">撤回消息</string>
+    <string name="message_recalled">消息已撤回</string>
+    <string name="typing">正在输入…</string>
+    <string name="online">在线</string>
+    <string name="offline">离线</string>
+    
+    <!-- 联系人 -->
+    <string name="add_contact">添加联系人</string>
+    <string name="search_contact">搜索联系人</string>
+    <string name="friend_request">好友请求</string>
+    <string name="accept">接受</string>
+    <string name="reject">拒绝</string>
+    <string name="add_friend">添加好友</string>
+    <string name="friend_request_sent">好友请求已发送</string>
+    <string name="friend_request_accepted">已接受好友请求</string>
+    <string name="friend_request_rejected">已拒绝好友请求</string>
+    <string name="delete_friend">删除好友</string>
+    <string name="delete_friend_confirm">确定要删除该好友吗？</string>
+    <string name="friend_deleted">好友已删除</string>
+    <string name="set_remark">设置备注</string>
+    <string name="remark">备注</string>
+    <string name="remark_saved">备注已保存</string>
+    
+    <!-- 朋友圈 -->
+    <string name="moments">朋友圈</string>
+    <string name="post_moment">发布动态</string>
+    <string name="write_something">这一刻的想法…</string>
+    <string name="select_image">选择图片</string>
+    <string name="select_video">选择视频</string>
+    <string name="location_optional">位置（可选）</string>
+    <string name="post">发布</string>
+    <string name="post_success">发布成功</string>
+    <string name="post_failed">发布失败</string>
+    <string name="like">点赞</string>
+    <string name="comment">评论</string>
+    <string name="share">分享</string>
+    <string name="delete_moment">删除动态</string>
+    <string name="delete_moment_confirm">确定要删除这条动态吗？</string>
+    <string name="moment_deleted">动态已删除</string>
+    <string name="write_comment">写评论…</string>
+    <string name="reply_to">回复</string>
+    <string name="no_comments">暂无评论</string>
+    <string name="like_list">点赞列表</string>
+    <string name="ai_comment">AI模拟评论</string>
+    <string name="select_friend_to_simulate">选择要模拟的好友</string>
+    <string name="generating_ai_comment">正在生成AI评论…</string>
+    <string name="ai_comment_success">AI评论生成成功</string>
+    <string name="ai_comment_failed">AI评论生成失败</string>
+    
+    <!-- 个人资料 -->
+    <string name="profile">个人资料</string>
+    <string name="edit_profile">编辑资料</string>
+    <string name="avatar">头像</string>
+    <string name="change_avatar">更换头像</string>
+    <string name="settings">设置</string>
+    <string name="theme">主题</string>
+    <string name="dark_mode">深色模式</string>
+    <string name="language">语言</string>
+    <string name="notification">通知</string>
+    <string name="privacy">隐私</string>
+    <string name="about">关于</string>
+    <string name="logout">退出登录</string>
+    <string name="logout_confirm">确定要退出登录吗？</string>
+    <string name="account_settings">账号设置</string>
+    <string name="change_password">修改密码</string>
+    <string name="old_password">原密码</string>
+    <string name="new_password">新密码</string>
+    <string name="password_changed">密码已修改</string>
+    
+    <!-- AI功能 -->
+    <string name="ai_chat">AI聊天</string>
+    <string name="ai_continue">AI续聊</string>
+    <string name="virtual_character">虚拟角色</string>
+    <string name="create_virtual_character">创建虚拟角色</string>
+    <string name="character_name">角色名称</string>
+    <string name="character_personality">角色性格</string>
+    <string name="character_background">角色背景</string>
+    <string name="character_created">角色已创建</string>
+    <string name="character_deleted">角色已删除</string>
+    <string name="delete_character">删除角色</string>
+    <string name="delete_character_confirm">确定要删除该角色吗？</string>
+    <string name="edit_character">编辑角色</string>
+    <string name="character_updated">角色已更新</string>
+</resources>

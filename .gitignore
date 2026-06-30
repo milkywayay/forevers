@@ -1,0 +1,62 @@
+# OS
+.DS_Store
+*.swp
+*~
+
+# Secrets — never commit
+AuthKey*.p8
+*.p8
+.env
+.env.*
+!.env.example
+ruanzhu-full/.env.runtime
+
+# Xcode
+build/
+DerivedData/
+*.xcuserstate
+**/xcuserdata/
+
+# Android
+.gradle/
+**/local.properties
+**/build/
+*.apk
+*.aab
+
+# Node.js
+node_modules/
+npm-debug.log*
+
+# Python
+.venv*/
+__pycache__/
+*.pyc
+
+# Archives & media
+*.zip
+*.mov
+*.MOV
+*.mp4
+*.MP4
+*.aac
+
+# Personal / thesis (not app source)
+2026届毕业论文材料装订/
+毕业论文*
+副本申报书*
+浮生寰语用户手册.docx
+thesis-figures/
+.venv-thesis/
+
+# Large vendored deps (use SPM / npm install instead)
+Starscream/
+socket.io-client-swift/
+
+# Unrelated subprojects in this workspace
+ruanzhu-full/
+backend-mem/
+cosmicps.com/
+fushenghui.cosmicps.com/
+Membership-ios/
+build/

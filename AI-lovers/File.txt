@@ -1,0 +1,2 @@
+socket.io-client-swift-master
+x-xcode-log://6FE063C9-1AD8-4194-84EB-435C25AE6505 dependency 'Starscream' in target 'SocketIO' requires explicit declaration; reference the package in the target dependency with '.product(name: "Starscream", package: "Starscream-master")'

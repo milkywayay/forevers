@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="primary">#6B46C1</color>
+    <color name="primary_dark">#5A3CA9</color>
+    <color name="primary_light">#D1C4E9</color>
+    <color name="accent">#FF4081</color>
+    <color name="accent_dark">#F50057</color>
+    <color name="accent_light">#FF80AB</color>
+    
+    <color name="text_primary">#212121</color>
+    <color name="text_secondary">#757575</color>
+    <color name="text_hint">#BDBDBD</color>
+    
+    <color name="background">#FFFFFF</color>
+    <color name="background_light">#F5F5F5</color>
+    <color name="background_dark">#EEEEEE</color>
+    
+    <color name="divider">#E0E0E0</color>
+    
+    <color name="bubble_sent">#E3F2FD</color>
+    <color name="bubble_received">#FFFFFF</color>
+    
+    <color name="online">#4CAF50</color>
+    <color name="offline">#9E9E9E</color>
+    
+    <color name="error">#F44336</color>
+    <color name="success">#4CAF50</color>
+    <color name="warning">#FFC107</color>
+    <color name="info">#2196F3</color>
+    
+    <!-- Dark Theme Colors -->
+    <color name="primary_night">#B39DDB</color>
+    <color name="primary_dark_night">#9575CD</color>
+    <color name="primary_light_night">#7E57C2</color>
+    <color name="accent_night">#FF80AB</color>
+    
+    <color name="text_primary_night">#FFFFFF</color>
+    <color name="text_secondary_night">#B0BEC5</color>
+    <color name="text_hint_night">#78909C</color>
+    
+    <color name="background_night">#121212</color>
+    <color name="background_light_night">#1E1E1E</color>
+    <color name="background_dark_night">#0A0A0A</color>
+    
+    <color name="divider_night">#424242</color>
+    
+    <color name="bubble_sent_night">#3F51B5</color>
+    <color name="bubble_received_night">#424242</color>
+</resources>

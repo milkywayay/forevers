@@ -1,0 +1,55 @@
+---
+description: 后端修改完成后必须部署到服务器，确保线上可访问最新后台
+globs: backend/message.cosmicps.com/**/*
+alwaysApply: false
+---
+
+# 后端修改后部署
+
+凡涉及 **backend/message.cosmicps.com** 的修改（包括但不限于路由、中间件、管理后台前端、配置），在修改完成后**必须执行部署**，确保线上环境可访问最新代码。
+
+## 部署步骤（按顺序执行）
+
+1. **上传已修改的文件到服务器**
+   - 若修改了 `public/admin/index.html` 或 `routes/admin.js`，用 scp 上传到 `root@82.156.87.57:/www/wwwroot/message.cosmicps.com/` 对应路径。
+   - 若修改了其他文件，按实际路径上传对应文件。
+   - 示例（在项目根或 backend/message.cosmicps.com 下执行）：
+     ```bash
+     scp -o StrictHostKeyChecking=no public/admin/index.html root@82.156.87.57:/www/wwwroot/message.cosmicps.com/public/admin/
+     scp -o StrictHostKeyChecking=no routes/admin.js root@82.156.87.57:/www/wwwroot/message.cosmicps.com/routes/
+     ```
+
+2. **在服务器上重启 Node 后台服务**
+   - SSH 到服务器后，在项目目录执行 `bash start.sh`（会先停掉旧进程再启动新进程）。
+   - 示例：
+     ```bash
+     ssh -o StrictHostKeyChecking=no root@82.156.87.57 "cd /www/wwwroot/message.cosmicps.com && bash start.sh"
+     ```
+
+3. **确认**
+   - 部署完成后告知用户：已上传并重启，可刷新后台或对应接口验证。
+
+## 注意
+
+- 不要重启整台服务器（不要执行 `reboot`），只重启后台对应的 Node 进程。
+- 若需上传多个文件，可合并为多条 scp 或一次 scp 多个文件；若有新增路由文件，需上传对应文件并重启。
+
+## 各域名实际服务器对照（重要：不同站点在不同服务器，千万别搞错）
+
+| 域名 | 实际服务器 | 部署根目录 |
+|------|-----------|------------|
+| `message.cosmicps.com` | `root@82.156.87.57` | `/www/wwwroot/message.cosmicps.com/` |
+| `dai.cosmicps.com` | `root@82.156.87.57` | `/www/wwwroot/dai.cosmicps.com/` |
+| `fushenghui.cosmicps.com` | `root@82.156.87.57` | `/www/wwwroot/fushenghui.cosmicps.com/` |
+| `mem.cosmicps.com` | `root@82.156.87.57` | `/www/wwwroot/mem.cosmicps.com/` |
+| **`cosmicps.com`（主站）** | **`root@82.156.87.57`** | `/www/wwwroot/cosmicps.com/` |
+
+部署任何站点前，必须先用 `dig +short <域名> @8.8.8.8` 或 `ssh root@82.156.87.57` 确认目标服务器。旧服务器 `101.42.255.122` 已停用，勿再部署。
+
+主站 cosmicps.com 服务器 SSH 频率有限制，多文件部署建议先打 tar 包再上传解压：
+
+```bash
+cd cosmicps.com && tar czf /tmp/cosmicps-deploy.tar.gz index.html galaxy.js index.css icons/
+scp /tmp/cosmicps-deploy.tar.gz root@82.156.87.57:/tmp/
+ssh root@82.156.87.57 "cd /www/wwwroot/cosmicps.com && tar xzf /tmp/cosmicps-deploy.tar.gz"
+```

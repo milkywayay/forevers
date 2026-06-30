@@ -33,7 +33,7 @@ The app connects to the production API by default. Configure endpoints in `AI-lo
 
 ```bash
 cd backend/message.cosmicps.com
-cp .env.example .env   # if present; fill in secrets locally
+cp env.example .env   # fill in secrets locally
 npm install
 npm start
 ```

@@ -1,0 +1,2 @@
+# 仅用于 scripts/md2docx_thesis.py 生成毕业论文 Word 版
+python-docx>=1.0.0

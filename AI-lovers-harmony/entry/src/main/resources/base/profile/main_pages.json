@@ -1,0 +1,18 @@
+{
+  "src": [
+    "pages/Index",
+    "pages/auth/LoginPage",
+    "pages/MainTabsPage",
+    "pages/chat/ChatDetailPage",
+    "pages/chat/NewChatPage",
+    "pages/moments/PostMomentPage",
+    "pages/moments/MomentFeedPage",
+    "pages/ai/CreateCharacterPage",
+    "pages/ai/AIChatPage",
+    "pages/ai/AIRechargePage",
+    "pages/profile/ProfileSettingsPage",
+    "pages/profile/EditProfilePage",
+    "pages/profile/FriendsPage",
+    "pages/profile/OtherUserPage"
+  ]
+}

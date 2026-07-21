@@ -13,7 +13,7 @@ class ChatListViewModel: ObservableObject {
     
     private let apiService = APIService.shared
     private let pinnedKey = "chat_pinned_session_ids"
-    private let mutedKey = "chat_muted_session_ids"
+    private let mutedKey = MuteStore.mutedKey
     
     private var unreadCountCache: [Int: Int] = [:]
     private var lastMessageCache: [Int: (message: String, time: String)] = [:]
@@ -30,23 +30,88 @@ class ChatListViewModel: ObservableObject {
             mutedSessionIds = Set(arr)
         }
     }
+
+    private func persistPinnedAndMuted() {
+        UserDefaults.standard.set(pinnedSessionIds, forKey: pinnedKey)
+        UserDefaults.standard.set(Array(mutedSessionIds), forKey: mutedKey)
+        for id in mutedSessionIds {
+            MuteStore.setMuted(id, muted: true, aiChat: false)
+        }
+    }
+
+    /// 从服务端会话标志同步置顶/免打扰（优先服务端，并写回本地缓存）
+    private func syncPreferencesFromServer(_ sessions: [ChatSession]) {
+        var pinned = pinnedSessionIds
+        var muted = mutedSessionIds
+        for s in sessions {
+            if let serverPinned = s.is_pinned {
+                if serverPinned {
+                    if !pinned.contains(s.id) { pinned.append(s.id) }
+                } else {
+                    pinned.removeAll { $0 == s.id }
+                }
+            }
+            if let serverMuted = s.is_muted {
+                MuteStore.setMuted(s.id, muted: serverMuted, aiChat: false)
+                if serverMuted {
+                    muted.insert(s.id)
+                } else {
+                    muted.remove(s.id)
+                }
+            }
+        }
+        pinnedSessionIds = pinned
+        mutedSessionIds = muted
+        persistPinnedAndMuted()
+    }
     
     func togglePin(sessionId: Int) {
-        if let idx = pinnedSessionIds.firstIndex(of: sessionId) {
-            pinnedSessionIds.remove(at: idx)
-        } else {
+        let willPin = !pinnedSessionIds.contains(sessionId)
+        if willPin {
             pinnedSessionIds.append(sessionId)
+        } else {
+            pinnedSessionIds.removeAll { $0 == sessionId }
         }
-        UserDefaults.standard.set(pinnedSessionIds, forKey: pinnedKey)
+        persistPinnedAndMuted()
+        Task {
+            do {
+                _ = try await apiService.updateSessionPreferencesAsync(sessionId: sessionId, isPinned: willPin)
+            } catch {
+                // 回滚本地
+                if willPin {
+                    pinnedSessionIds.removeAll { $0 == sessionId }
+                } else {
+                    pinnedSessionIds.append(sessionId)
+                }
+                persistPinnedAndMuted()
+                errorMessage = L10n.err("更新置顶失败：", "Failed to update pin: ", error: error)
+            }
+        }
     }
     
     func toggleMute(sessionId: Int) {
-        if mutedSessionIds.contains(sessionId) {
-            mutedSessionIds.remove(sessionId)
-        } else {
+        let willMute = !mutedSessionIds.contains(sessionId)
+        if willMute {
             mutedSessionIds.insert(sessionId)
+        } else {
+            mutedSessionIds.remove(sessionId)
         }
-        UserDefaults.standard.set(Array(mutedSessionIds), forKey: mutedKey)
+        MuteStore.setMuted(sessionId, muted: willMute, aiChat: false)
+        persistPinnedAndMuted()
+        Task {
+            do {
+                _ = try await apiService.updateSessionPreferencesAsync(sessionId: sessionId, isMuted: willMute)
+            } catch {
+                if willMute {
+                    mutedSessionIds.remove(sessionId)
+                } else {
+                    mutedSessionIds.insert(sessionId)
+                }
+                MuteStore.setMuted(sessionId, muted: !willMute, aiChat: false)
+                persistPinnedAndMuted()
+                errorMessage = L10n.err("更新免打扰失败：", "Failed to update mute: ", error: error)
+            }
+        }
     }
     
     func isPinned(_ sessionId: Int) -> Bool {
@@ -75,6 +140,7 @@ class ChatListViewModel: ObservableObject {
             
             // 首页「聊天」Tab：仅展示真实单聊 + 群聊（不展示 AI/虚拟角色会话）
             let newSessions = response.sessions.filter { $0.chat_type == "real" || $0.chat_type == "group" }
+            syncPreferencesFromServer(newSessions)
             
             // 合并未读计数和最后一条消息：本地已读/实时更新优先
             let mergedSessions = mergeWithLocalUpdates(newSessions)
@@ -117,26 +183,10 @@ class ChatListViewModel: ObservableObject {
                 
                 // 如果本地有更新的未读数或最后一条消息，创建新会话对象
                 if finalUnread != serverUnread || finalLastMessage != session.last_message {
-                    let updated = ChatSession(
-                        id: session.id,
-                        user_id: session.user_id,
-                        chat_type: session.chat_type,
-                        target_user_id: session.target_user_id,
-                        virtual_character_id: session.virtual_character_id,
-                        group_id: session.group_id,
-                        title: session.title,
-                        last_message_at: finalLastMessageAt,
-                        created_at: session.created_at,
-                        updated_at: session.updated_at,
-                        target_nickname: session.target_nickname,
-                        target_avatar: session.target_avatar,
-                        target_email: session.target_email,
-                        virtual_character_name: session.virtual_character_name,
-                        virtual_character_avatar: session.virtual_character_avatar,
-                        group_name: session.group_name,
-                        group_avatar: session.group_avatar,
-                        last_message: finalLastMessage,
-                        unread_count: finalUnread
+                    let updated = session.withUpdated(
+                        lastMessage: finalLastMessage,
+                        lastMessageAt: finalLastMessageAt,
+                        unreadCount: finalUnread
                     )
                     mergedSessions.append(updated)
                 } else {
@@ -150,28 +200,14 @@ class ChatListViewModel: ObservableObject {
     }
     
     /// 更新会话的最后一条消息（用于实时更新，无需重新加载整个列表）
-    /// - Parameters:
-    ///   - sessionId: 会话ID
-    ///   - lastMessage: 最后一条消息内容
-    ///   - lastMessageAt: 最后一条消息时间
-    ///   - incrementUnread: 是否增加未读数量（true: +1，false: 保持不变）
-    ///   - resetUnread: 是否重置未读数量为0（优先级高于 incrementUnread）
-    /// - Returns: 是否找到并更新了会话
     @discardableResult
     func updateSessionLastMessage(sessionId: Int, lastMessage: String, lastMessageAt: String, incrementUnread: Bool = false, resetUnread: Bool = false) -> Bool {
-        // 无论会话是否存在，都更新本地缓存
-        // 这样即使刷新列表，也能保留最新数据
         lastMessageCache[sessionId] = (message: lastMessage, time: lastMessageAt)
         
         guard let index = sessions.firstIndex(where: { $0.id == sessionId }) else {
-            // 如果会话不存在，可能是：
-            // 1. 发送方的会话ID（不是接收方的）- 应该忽略
-            // 2. 新会话，还没在列表中 - 需要刷新列表
             print("⚠️ [会话更新] 会话不存在: sessionId=\(sessionId)，将尝试刷新列表")
             
-            // 如果需要增加未读，说明是收到的新消息，可能是新会话
             if incrementUnread {
-                // 更新未读缓存
                 let currentUnread = unreadCountCache[sessionId] ?? 0
                 unreadCountCache[sessionId] = currentUnread + 1
                 print("🔢 [未读数缓存] sessionId=\(sessionId), \(currentUnread) -> \(currentUnread + 1)")
@@ -182,7 +218,6 @@ class ChatListViewModel: ObservableObject {
         
         let existingSession = sessions[index]
         
-        // 计算新的未读数量（使用缓存来避免竞态条件）
         let currentUnread = unreadCountCache[sessionId] ?? existingSession.unread_count ?? 0
         let newUnreadCount: Int
         
@@ -194,36 +229,16 @@ class ChatListViewModel: ObservableObject {
             newUnreadCount = currentUnread
         }
         
-        // 更新缓存
         unreadCountCache[sessionId] = newUnreadCount
         
-        // 关键日志：未读数变化
         print("🔢 [未读数] sessionId=\(sessionId), \(currentUnread) -> \(newUnreadCount), 消息=\(lastMessage.prefix(20))")
         
-        // 创建更新后的会话
-        let updated = ChatSession(
-            id: existingSession.id,
-            user_id: existingSession.user_id,
-            chat_type: existingSession.chat_type,
-            target_user_id: existingSession.target_user_id,
-            virtual_character_id: existingSession.virtual_character_id,
-            group_id: existingSession.group_id,
-            title: existingSession.title,
-            last_message_at: lastMessageAt,
-            created_at: existingSession.created_at,
-            updated_at: existingSession.updated_at,
-            target_nickname: existingSession.target_nickname,
-            target_avatar: existingSession.target_avatar,
-            target_email: existingSession.target_email,
-            virtual_character_name: existingSession.virtual_character_name,
-            virtual_character_avatar: existingSession.virtual_character_avatar,
-            group_name: existingSession.group_name,
-            group_avatar: existingSession.group_avatar,
-            last_message: lastMessage,
-            unread_count: newUnreadCount
+        let updated = existingSession.withUpdated(
+            lastMessage: lastMessage,
+            lastMessageAt: lastMessageAt,
+            unreadCount: newUnreadCount
         )
         
-        // 整表替换以触发 @Published，确保 SwiftUI 刷新列表（remove/insert 不触发 setter）
         var newSessions = sessions
         newSessions.remove(at: index)
         newSessions.insert(updated, at: 0)
@@ -243,26 +258,10 @@ class ChatListViewModel: ObservableObject {
         guard let index = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
         
         let existingSession = sessions[index]
-        let updated = ChatSession(
-            id: existingSession.id,
-            user_id: existingSession.user_id,
-            chat_type: existingSession.chat_type,
-            target_user_id: existingSession.target_user_id,
-            virtual_character_id: existingSession.virtual_character_id,
-            group_id: existingSession.group_id,
-            title: existingSession.title,
-            last_message_at: existingSession.last_message_at,
-            created_at: existingSession.created_at,
-            updated_at: existingSession.updated_at,
-            target_nickname: existingSession.target_nickname,
-            target_avatar: existingSession.target_avatar,
-            target_email: existingSession.target_email,
-            virtual_character_name: existingSession.virtual_character_name,
-            virtual_character_avatar: existingSession.virtual_character_avatar,
-            group_name: existingSession.group_name,
-            group_avatar: existingSession.group_avatar,
-            last_message: existingSession.last_message,
-            unread_count: 0
+        let updated = existingSession.withUpdated(
+            lastMessage: existingSession.last_message,
+            lastMessageAt: existingSession.last_message_at,
+            unreadCount: 0
         )
         
         var newSessions = sessions
@@ -270,7 +269,6 @@ class ChatListViewModel: ObservableObject {
         objectWillChange.send()
         sessions = newSessions
         
-        // 关键日志：清除未读数
         if oldCount > 0 {
             print("🔢 [未读数清除] sessionId=\(sessionId), \(oldCount) -> 0")
         }
@@ -287,8 +285,7 @@ class ChatListViewModel: ObservableObject {
             unreadCountCache.removeValue(forKey: sessionId)
             pinnedSessionIds.removeAll { $0 == sessionId }
             mutedSessionIds.remove(sessionId)
-            UserDefaults.standard.set(pinnedSessionIds, forKey: pinnedKey)
-            UserDefaults.standard.set(Array(mutedSessionIds), forKey: mutedKey)
+            persistPinnedAndMuted()
             await loadSessions()
         } catch {
             errorMessage = L10n.err("删除会话失败：", "Failed to delete chat: ", error: error)

@@ -2,112 +2,462 @@ import SwiftUI
 
 struct FriendsView: View {
     @EnvironmentObject var viewModel: FriendsViewModel
-    @StateObject private var unreadManager = FriendRequestUnreadManager.shared
-    @State private var selectedTab = 0
-    @State private var showAddFriend = false
+    @EnvironmentObject var authViewModel: AuthViewModel
     @EnvironmentObject var languageSettings: AppLanguageSettings
+    @StateObject private var unreadManager = FriendRequestUnreadManager.shared
 
-    var body: some View {
-        NavigationView {
-            VStack(spacing: 0) {
-                HStack(spacing: 0) {
-                    tabButton(title: L10n.raw("好友", "Friends", lang: languageSettings.current), tag: 0)
-                    tabButton(title: L10n.raw("请求", "Requests", lang: languageSettings.current), tag: 1, badge: unreadManager.unreadCount)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .background(Color(.systemBackground))
+    @State private var selectedTab = 0
+    @State private var searchText = ""
+    @State private var showAddFriend = false
+    @State private var profileUserId: Int?
+    @State private var isStartingChat = false
 
-                if selectedTab == 0 {
-                    friendsList
-                } else {
-                    requestsList
-                        .onAppear { unreadManager.markAsSeen() }
-                }
-            }
-            .onChange(of: selectedTab) { newTab in
-                // 切换标签时以服务器为准刷新，清除可能残留的幽灵数据
-                if newTab == 0 {
-                    viewModel.loadFriends()
-                    viewModel.loadDeletedFriends()
-                } else {
-                    viewModel.loadRequests()
-                }
-            }
-            .navigationTitle(L10n.raw("好友", "Friends", lang: languageSettings.current))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button(action: { showAddFriend = true }) {
-                        Image(systemName: "person.badge.plus")
-                            .font(.system(size: 18, weight: .medium))
-                    }
-                }
-            }
-            .sheet(isPresented: $showAddFriend) {
-                AddFriendView(viewModel: viewModel)
-            }
-            .overlay(friendsToastOverlay)
-            .alert(L10n.raw("提示", "Notice", lang: languageSettings.current), isPresented: Binding(
-                get: { viewModel.errorMessage != nil },
-                set: { if !$0 { viewModel.errorMessage = nil } }
-            )) {
-                Button(L10n.raw("确定", "OK", lang: languageSettings.current)) { viewModel.errorMessage = nil }
-            } message: {
-                if let msg = viewModel.errorMessage { Text(msg) }
-            }
-            .onAppear {
-                viewModel.loadFriends()
-                viewModel.loadRequests()
-                viewModel.loadDeletedFriends()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("AcceptFriendRequest"))) { notification in
-                if let friendId = notification.userInfo?["friendId"] as? Int {
-                    viewModel.acceptFriendRequestFromNotification(friendId: friendId)
-                }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("RejectFriendRequest"))) { notification in
-                if let friendId = notification.userInfo?["friendId"] as? Int {
-                    viewModel.rejectFriendRequest(friendId: friendId)
-                }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("OpenFriendRequests"))) { _ in
-                selectedTab = 1
-                viewModel.loadRequests()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("OpenFriendsListInFriendsView"))) { _ in
-                selectedTab = 0
-                viewModel.loadFriends()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("OpenFriendRequestsInFriendsView"))) { _ in
-                selectedTab = 1
-                viewModel.loadRequests()
-            }
+    private var themeColor: Color {
+        Color(hex: authViewModel.currentUser?.theme_color ?? "#0DA685")
+    }
+
+    private var filteredFriends: [Friendship] {
+        let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !keyword.isEmpty else { return viewModel.friends }
+        return viewModel.friends.filter { friend in
+            let name = (friend.nickname ?? "").lowercased()
+            let email = (friend.email ?? "").lowercased()
+            return name.contains(keyword) || email.contains(keyword)
         }
     }
 
-    private func tabButton(title: String, tag: Int, badge: Int = 0) -> some View {
-        Button {
-            selectedTab = tag
+    private var groupedFriends: [(letter: String, friends: [Friendship])] {
+        let grouped = Dictionary(grouping: filteredFriends) { friend -> String in
+            sectionLetter(for: friend.nickname ?? friend.email ?? "#")
+        }
+        return grouped.keys.sorted().map { key in
+            let items = (grouped[key] ?? []).sorted {
+                ($0.nickname ?? $0.email ?? "").localizedCaseInsensitiveCompare($1.nickname ?? $1.email ?? "") == .orderedAscending
+            }
+            return (key, items)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            headerSection
+            tabSection
+            if selectedTab == 0 {
+                friendsSearchBar
+                friendsContent
+            } else {
+                requestsContent
+                    .onAppear { unreadManager.markAsSeen() }
+            }
+        }
+        .background(AppTheme.background.ignoresSafeArea())
+        .navigationTitle(L10n.raw("好友", "Friends", lang: languageSettings.current))
+        .navigationBarTitleDisplayMode(.inline)
+        .hidesMainTabBar()
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button(action: { showAddFriend = true }) {
+                    Image(systemName: "person.badge.plus")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(themeColor)
+                }
+            }
+        }
+        .sheet(isPresented: $showAddFriend) {
+            AddFriendView(viewModel: viewModel)
+                .environmentObject(languageSettings)
+        }
+        .sheet(isPresented: Binding(
+            get: { profileUserId != nil },
+            set: { if !$0 { profileUserId = nil } }
+        )) {
+            if let userId = profileUserId {
+                OtherUserProfileSheet(userId: userId)
+                    .environmentObject(authViewModel)
+                    .environmentObject(languageSettings)
+                    .environmentObject(viewModel)
+            }
+        }
+        .overlay(friendsToastOverlay)
+        .overlay {
+            if isStartingChat {
+                Color.black.opacity(0.12).ignoresSafeArea()
+                ProgressView()
+                    .padding(18)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+        }
+        .alert(L10n.raw("提示", "Notice", lang: languageSettings.current), isPresented: Binding(
+            get: { viewModel.errorMessage != nil },
+            set: { if !$0 { viewModel.errorMessage = nil } }
+        )) {
+            Button(L10n.raw("确定", "OK", lang: languageSettings.current)) { viewModel.errorMessage = nil }
+        } message: {
+            if let msg = viewModel.errorMessage { Text(msg) }
+        }
+        .onAppear {
+            viewModel.loadFriends()
+            viewModel.loadRequests()
+            viewModel.loadDeletedFriends()
+        }
+        .onChange(of: selectedTab) { newTab in
+            if newTab == 0 {
+                viewModel.loadFriends()
+                viewModel.loadDeletedFriends()
+            } else {
+                viewModel.loadRequests()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("AcceptFriendRequest"))) { notification in
+            if let friendId = notification.userInfo?["friendId"] as? Int {
+                viewModel.acceptFriendRequestFromNotification(friendId: friendId)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("RejectFriendRequest"))) { notification in
+            if let friendId = notification.userInfo?["friendId"] as? Int {
+                viewModel.rejectFriendRequest(friendId: friendId)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("OpenFriendRequests"))) { _ in
+            selectedTab = 1
+            viewModel.loadRequests()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("OpenFriendsListInFriendsView"))) { _ in
+            selectedTab = 0
+            viewModel.loadFriends()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("OpenFriendRequestsInFriendsView"))) { _ in
+            selectedTab = 1
+            viewModel.loadRequests()
+        }
+    }
+
+    // MARK: - Header / Tabs / Search
+
+    private var headerSection: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(L10n.raw("我的好友", "My Friends", lang: languageSettings.current))
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundColor(.primary)
+                Text(
+                    L10n.raw(
+                        "\(viewModel.friends.count) 位好友 · \(unreadManager.unreadCount) 条请求",
+                        "\(viewModel.friends.count) friends · \(unreadManager.unreadCount) requests",
+                        lang: languageSettings.current
+                    )
+                )
+                .font(.system(size: 13))
+                .foregroundColor(.secondary)
+            }
+            Spacer()
+            Button {
+                showAddFriend = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 13, weight: .bold))
+                    Text(L10n.raw("添加", "Add", lang: languageSettings.current))
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(
+                    Capsule(style: .continuous).fill(themeColor)
+                )
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 8)
+        .padding(.bottom, 14)
+    }
+
+    private var tabSection: some View {
+        HStack(spacing: 8) {
+            tabChip(
+                title: L10n.raw("好友", "Friends", lang: languageSettings.current),
+                tag: 0,
+                count: viewModel.friends.count
+            )
+            tabChip(
+                title: L10n.raw("请求", "Requests", lang: languageSettings.current),
+                tag: 1,
+                count: unreadManager.unreadCount,
+                badgeStyle: true
+            )
+        }
+        .padding(5)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(AppTheme.cardBackground)
+                .shadow(color: Color.black.opacity(0.04), radius: 10, x: 0, y: 4)
+        )
+        .padding(.horizontal, 20)
+        .padding(.bottom, 12)
+    }
+
+    private func tabChip(title: String, tag: Int, count: Int, badgeStyle: Bool = false) -> some View {
+        let selected = selectedTab == tag
+        return Button {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                selectedTab = tag
+            }
         } label: {
             HStack(spacing: 6) {
                 Text(title)
-                    .font(.system(size: 16, weight: selectedTab == tag ? .semibold : .regular))
-                    .foregroundColor(selectedTab == tag ? AppTheme.accentGreen : .secondary)
-                if badge > 0 && tag == 1 {
-                    Text("\(badge)")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 6)
+                    .font(.system(size: 15, weight: selected ? .semibold : .medium))
+                if count > 0 {
+                    Text("\(count)")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(badgeStyle && !selected ? .white : (selected ? themeColor : .secondary))
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(Color.red)
-                        .clipShape(Capsule())
+                        .background(
+                            Capsule().fill(
+                                badgeStyle && !selected
+                                ? Color.red
+                                : (selected ? themeColor.opacity(0.15) : Color.black.opacity(0.06))
+                            )
+                        )
                 }
             }
+            .foregroundColor(selected ? themeColor : .secondary)
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 10)
+            .padding(.vertical, 11)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(selected ? themeColor.opacity(0.12) : Color.clear)
+            )
         }
         .buttonStyle(.plain)
+    }
+
+    private var friendsSearchBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .foregroundColor(.secondary)
+            TextField(
+                L10n.raw("搜索好友昵称或邮箱", "Search friends", lang: languageSettings.current),
+                text: $searchText
+            )
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(AppTheme.cardBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.black.opacity(0.04), lineWidth: 1)
+        )
+        .padding(.horizontal, 20)
+        .padding(.bottom, 10)
+    }
+
+    // MARK: - Friends
+
+    private var friendsContent: some View {
+        ScrollView {
+            LazyVStack(spacing: 18, pinnedViews: [.sectionHeaders]) {
+                if viewModel.friends.isEmpty {
+                    emptyState(
+                        icon: "person.2",
+                        title: L10n.raw("还没有好友", "No friends yet", lang: languageSettings.current),
+                        subtitle: L10n.raw("点右上角添加，或扫一扫认识新朋友", "Tap Add to find people", lang: languageSettings.current)
+                    )
+                } else if filteredFriends.isEmpty {
+                    emptyState(
+                        icon: "magnifyingglass",
+                        title: L10n.raw("没有匹配的好友", "No matching friends", lang: languageSettings.current),
+                        subtitle: L10n.raw("换个关键词试试", "Try another keyword", lang: languageSettings.current)
+                    )
+                } else {
+                    ForEach(groupedFriends, id: \.letter) { group in
+                        Section {
+                            VStack(spacing: 10) {
+                                ForEach(group.friends) { friend in
+                                    FriendCard(
+                                        friend: friend,
+                                        themeColor: themeColor,
+                                        onOpenProfile: {
+                                            profileUserId = friend.peerUserId
+                                        },
+                                        onChat: {
+                                            Task { await startChat(with: friend.peerUserId) }
+                                        },
+                                        onDelete: {
+                                            viewModel.deleteFriend(friendId: friend.peerUserId)
+                                        }
+                                    )
+                                    .environmentObject(languageSettings)
+                                }
+                            }
+                        } header: {
+                            HStack {
+                                Text(group.letter)
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundColor(themeColor)
+                                Text("\(group.friends.count)")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(.secondary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 4)
+                            .background(AppTheme.background.opacity(0.95))
+                        }
+                    }
+
+                    if !viewModel.deletedFriends.isEmpty && searchText.isEmpty {
+                        deletedFriendsSection
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 28)
+        }
+        .refreshable {
+            viewModel.loadFriends()
+            viewModel.loadDeletedFriends()
+        }
+    }
+
+    private var deletedFriendsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(L10n.raw("已删除的好友", "Deleted friends", lang: languageSettings.current))
+                .font(.system(size: 13, weight: .bold))
+                .foregroundColor(.secondary)
+                .padding(.top, 8)
+
+            ForEach(viewModel.deletedFriends) { friend in
+                DeletedFriendCard(friend: friend, viewModel: viewModel, themeColor: themeColor)
+                    .environmentObject(languageSettings)
+            }
+
+            Text(L10n.raw("开启 AI 续聊后，可在动态评论等场景模拟对方说话风格。", "Enable AI continue to mimic their style in moments.", lang: languageSettings.current))
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .padding(.top, 2)
+        }
+    }
+
+    // MARK: - Requests
+
+    private var requestsContent: some View {
+        ScrollView {
+            LazyVStack(spacing: 16) {
+                if viewModel.incomingRequests.isEmpty && viewModel.outgoingRequests.isEmpty {
+                    emptyState(
+                        icon: "tray",
+                        title: L10n.raw("暂无好友请求", "No requests", lang: languageSettings.current),
+                        subtitle: L10n.raw("新的好友申请会出现在这里", "New requests will show up here", lang: languageSettings.current)
+                    )
+                } else {
+                    if !viewModel.incomingRequests.isEmpty {
+                        sectionLabel(L10n.raw("待处理", "Incoming", lang: languageSettings.current))
+                        ForEach(viewModel.incomingRequests) { request in
+                            IncomingRequestCard(
+                                request: request,
+                                themeColor: themeColor,
+                                onAccept: { viewModel.acceptFriendRequest(friendId: request.requesterUserId) },
+                                onReject: { viewModel.rejectFriendRequest(friendId: request.requesterUserId) },
+                                onOpenProfile: { profileUserId = request.requesterUserId }
+                            )
+                            .environmentObject(languageSettings)
+                        }
+                    }
+
+                    if !viewModel.outgoingRequests.isEmpty {
+                        sectionLabel(L10n.raw("我发出的", "Sent", lang: languageSettings.current))
+                        ForEach(viewModel.outgoingRequests) { request in
+                            OutgoingRequestCard(request: request, themeColor: themeColor)
+                                .environmentObject(languageSettings)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 4)
+            .padding(.bottom, 28)
+        }
+        .refreshable {
+            viewModel.loadRequests()
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func sectionLabel(_ text: String) -> some View {
+        HStack {
+            Text(text)
+                .font(.system(size: 13, weight: .bold))
+                .foregroundColor(.secondary)
+            Spacer()
+        }
+        .padding(.top, 4)
+    }
+
+    private func emptyState(icon: String, title: String, subtitle: String) -> some View {
+        VStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .fill(themeColor.opacity(0.12))
+                    .frame(width: 72, height: 72)
+                Image(systemName: icon)
+                    .font(.system(size: 28, weight: .medium))
+                    .foregroundColor(themeColor)
+            }
+            Text(title)
+                .font(.system(size: 17, weight: .semibold))
+            Text(subtitle)
+                .font(.system(size: 13))
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 64)
+    }
+
+    private func sectionLetter(for name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first else { return "#" }
+        let upper = String(first).uppercased()
+        if ("A"..."Z").contains(upper) {
+            return upper
+        }
+        return "#"
+    }
+
+    private func startChat(with userId: Int) async {
+        guard !isStartingChat else { return }
+        isStartingChat = true
+        defer { isStartingChat = false }
+        do {
+            let response = try await APIService.shared.createChatSessionAsync(
+                chatType: .real,
+                targetUserId: userId
+            )
+            NotificationCenter.default.post(
+                name: NSNotification.Name("OpenChatSession"),
+                object: nil,
+                userInfo: ["sessionId": response.session.id]
+            )
+        } catch {
+            viewModel.errorMessage = L10n.err("创建会话失败：", "Failed to create chat: ", error: error)
+        }
     }
 
     @ViewBuilder
@@ -115,197 +465,128 @@ struct FriendsView: View {
         if let msg = viewModel.successMessage {
             VStack {
                 Text(msg)
-                    .font(.subheadline)
+                    .font(.subheadline.weight(.medium))
                     .foregroundColor(.white)
-                    .padding(.horizontal, 20)
+                    .padding(.horizontal, 18)
                     .padding(.vertical, 12)
-                    .background(Color.green)
-                    .cornerRadius(10)
-                    .padding(.top, 8)
+                    .background(themeColor)
+                    .clipShape(Capsule())
+                    .padding(.top, 10)
                 Spacer()
             }
             .animation(.easeInOut(duration: 0.25), value: viewModel.successMessage)
         }
     }
-
-    private var friendsList: some View {
-        List {
-            if viewModel.friends.isEmpty {
-                VStack(spacing: 12) {
-                    Image(systemName: "person.2")
-                        .font(.system(size: 44))
-                        .foregroundColor(.secondary.opacity(0.6))
-                    Text(L10n.raw("暂无好友", "No friends yet", lang: languageSettings.current))
-                        .foregroundColor(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 40)
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-            } else {
-                Section {
-                    ForEach(viewModel.friends) { friend in
-                        FriendRow(
-                            friend: friend,
-                            onDelete: {
-                                viewModel.deleteFriend(friendId: friend.friend_user_id ?? friend.friend_id)
-                            }
-                        )
-                    }
-                    .onDelete { offsets in
-                        for index in offsets {
-                            let friend = viewModel.friends[index]
-                            viewModel.deleteFriend(friendId: friend.friend_user_id ?? friend.friend_id)
-                        }
-                    }
-                } header: {
-                    Text(L10n.raw("好友列表", "Friends", lang: languageSettings.current))
-                        .font(.subheadline.weight(.medium))
-                        .foregroundColor(.secondary)
-                } footer: {
-                    Text(L10n.raw("左滑可删除好友", "Swipe left to delete", lang: languageSettings.current))
-                        .font(.caption2)
-                }
-                if !viewModel.deletedFriends.isEmpty {
-                    Section {
-                        ForEach(viewModel.deletedFriends) { friend in
-                            DeletedFriendRow(friend: friend, viewModel: viewModel)
-                        }
-                    } header: {
-                        Text(L10n.raw("已删除的好友", "Deleted friends", lang: languageSettings.current))
-                            .font(.subheadline.weight(.medium))
-                            .foregroundColor(.secondary)
-                    } footer: {
-                        Text(L10n.raw("开启「AI 续聊」后，可在发动态、AI 模拟评论等场景下由 AI 模拟该好友的说话风格。", "Enable \"AI continue\" to let AI mimic this friend in moments and comments.", lang: languageSettings.current))
-                            .font(.caption2)
-                    }
-                }
-            }
-        }
-        .listStyle(.insetGrouped)
-        .refreshable {
-            viewModel.loadFriends()
-            viewModel.loadDeletedFriends()
-        }
-    }
-
-    private var requestsList: some View {
-        List {
-            if viewModel.incomingRequests.isEmpty && viewModel.outgoingRequests.isEmpty {
-                VStack(spacing: 12) {
-                    Image(systemName: "person.2.slash")
-                        .font(.system(size: 44))
-                        .foregroundColor(.secondary.opacity(0.6))
-                    Text(L10n.raw("暂无好友请求", "No requests", lang: languageSettings.current))
-                        .foregroundColor(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 40)
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-            } else {
-                if !viewModel.incomingRequests.isEmpty {
-                    Section {
-                        ForEach(viewModel.incomingRequests) { request in
-                            FriendRequestRow(
-                                request: request,
-                                direction: .incoming,
-                                onAccept: {
-                                    viewModel.acceptFriendRequest(friendId: request.requesterUserId)
-                                },
-                                onReject: {
-                                    viewModel.rejectFriendRequest(friendId: request.requesterUserId)
-                                }
-                            )
-                        }
-                    } header: {
-                        Text(L10n.raw("对方发来的请求", "Received", lang: languageSettings.current))
-                            .font(.subheadline.weight(.medium))
-                            .foregroundColor(.secondary)
-                    }
-                }
-                if !viewModel.outgoingRequests.isEmpty {
-                    Section {
-                        ForEach(viewModel.outgoingRequests) { request in
-                            FriendRequestOutgoingRow(request: request)
-                        }
-                    } header: {
-                        Text(L10n.raw("我发出的请求", "Sent by me", lang: languageSettings.current))
-                            .font(.subheadline.weight(.medium))
-                            .foregroundColor(.secondary)
-                    } footer: {
-                        Text(L10n.raw("对方未同意或拒绝前会显示在此。", "Shown here until they accept or decline.", lang: languageSettings.current))
-                            .font(.caption2)
-                    }
-                }
-            }
-        }
-        .listStyle(.insetGrouped)
-        .refreshable {
-            viewModel.loadRequests()
-        }
-    }
 }
 
-struct FriendRow: View {
+// MARK: - Cards
+
+private struct FriendCard: View {
     let friend: Friendship
-    var onDelete: (() -> Void)?
+    let themeColor: Color
+    var onOpenProfile: () -> Void
+    var onChat: () -> Void
+    var onDelete: () -> Void
+
     @EnvironmentObject var languageSettings: AppLanguageSettings
     @State private var showDeleteConfirm = false
 
+    private var displayName: String {
+        friend.nickname ?? friend.email ?? L10n.raw("用户", "User", lang: languageSettings.current)
+    }
+
     var body: some View {
-        HStack(spacing: 14) {
-            avatarView(url: friend.avatar_url, fallbackName: friend.nickname ?? friend.email ?? "?")
-            VStack(alignment: .leading, spacing: 4) {
-                Text(friend.nickname ?? friend.email ?? L10n.raw("用户", "User", lang: languageSettings.current))
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.primary)
-                if let email = friend.email {
-                    Text(email)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+        Button(action: onOpenProfile) {
+            HStack(spacing: 14) {
+                friendAvatar(url: friend.avatar_url, name: displayName, size: 52, themeColor: themeColor)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(displayName)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                    if let email = friend.email, !(friend.nickname ?? "").isEmpty {
+                        Text(email)
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    } else {
+                        Text(L10n.raw("点击查看资料", "Tap to view profile", lang: languageSettings.current))
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                    }
                 }
+
+                Spacer(minLength: 8)
+
+                Button(action: onChat) {
+                    Image(systemName: "bubble.left.and.bubble.right.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(themeColor)
+                        .frame(width: 38, height: 38)
+                        .background(themeColor.opacity(0.12))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
             }
-            Spacer()
+            .padding(14)
+            .background(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(AppTheme.cardBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .stroke(Color.black.opacity(0.04), lineWidth: 1)
+            )
+            .shadow(color: Color.black.opacity(0.04), radius: 10, x: 0, y: 4)
         }
-        .padding(.vertical, 8)
+        .buttonStyle(.plain)
         .contextMenu {
-            Button(role: .destructive, action: { showDeleteConfirm = true }) {
+            Button(action: onOpenProfile) {
+                Label(L10n.raw("查看资料", "View profile", lang: languageSettings.current), systemImage: "person.crop.circle")
+            }
+            Button(action: onChat) {
+                Label(L10n.raw("发消息", "Message", lang: languageSettings.current), systemImage: "bubble.left")
+            }
+            Button(role: .destructive) {
+                showDeleteConfirm = true
+            } label: {
                 Label(L10n.raw("删除好友", "Delete friend", lang: languageSettings.current), systemImage: "person.badge.minus")
             }
         }
         .alert(L10n.raw("删除好友", "Delete friend", lang: languageSettings.current), isPresented: $showDeleteConfirm) {
             Button(L10n.raw("取消", "Cancel", lang: languageSettings.current), role: .cancel) {}
-            Button(L10n.raw("删除", "Delete", lang: languageSettings.current), role: .destructive) {
-                onDelete?()
-            }
+            Button(L10n.raw("删除", "Delete", lang: languageSettings.current), role: .destructive, action: onDelete)
         } message: {
-            Text(L10n.raw("确定删除该好友？删除后可在下方「已删除的好友」中开启 AI 续聊。", "Delete this friend? You can enable AI continue for them under \"Deleted friends\".", lang: languageSettings.current))
+            Text(L10n.raw("确定删除该好友？删除后可在下方开启 AI 续聊。", "Delete this friend?", lang: languageSettings.current))
         }
     }
 }
 
-struct DeletedFriendRow: View {
+private struct DeletedFriendCard: View {
     let friend: Friendship
     @ObservedObject var viewModel: FriendsViewModel
+    let themeColor: Color
     @EnvironmentObject var languageSettings: AppLanguageSettings
 
-    private var isAIEnabled: Bool {
-        friend.ai_comment_enabled == true
+    private var isAIEnabled: Bool { friend.ai_comment_enabled == true }
+    private var displayName: String {
+        friend.nickname ?? friend.email ?? L10n.raw("用户", "User", lang: languageSettings.current)
     }
 
     var body: some View {
         HStack(spacing: 14) {
-            avatarView(url: friend.avatar_url, fallbackName: friend.nickname ?? friend.email ?? "?")
+            friendAvatar(url: friend.avatar_url, name: displayName, size: 48, themeColor: themeColor)
             VStack(alignment: .leading, spacing: 4) {
-                Text(friend.nickname ?? friend.email ?? L10n.raw("用户", "User", lang: languageSettings.current))
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.primary)
-                Text(isAIEnabled
-                     ? L10n.raw("已开启 AI 续聊", "AI continue on", lang: languageSettings.current)
-                     : L10n.raw("已关闭 AI 续聊", "AI continue off", lang: languageSettings.current))
-                    .font(.caption)
-                    .foregroundColor(isAIEnabled ? AppTheme.accentGreen : .secondary)
+                Text(displayName)
+                    .font(.system(size: 15, weight: .semibold))
+                Text(
+                    isAIEnabled
+                    ? L10n.raw("已开启 AI 续聊", "AI continue on", lang: languageSettings.current)
+                    : L10n.raw("已关闭 AI 续聊", "AI continue off", lang: languageSettings.current)
+                )
+                .font(.caption)
+                .foregroundColor(isAIEnabled ? themeColor : .secondary)
             }
             Spacer()
             Toggle("", isOn: Binding(
@@ -313,103 +594,177 @@ struct DeletedFriendRow: View {
                 set: { viewModel.setAICommentEnabled(friendId: friend.friend_id, enabled: $0) }
             ))
             .labelsHidden()
+            .tint(themeColor)
         }
-        .padding(.vertical, 8)
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(AppTheme.cardBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.black.opacity(0.04), lineWidth: 1)
+        )
     }
 }
 
-enum FriendRequestDirection {
-    case incoming
-}
-
-struct FriendRequestRow: View {
+private struct IncomingRequestCard: View {
     let request: Friendship
-    let direction: FriendRequestDirection
-    let onAccept: () -> Void
-    let onReject: () -> Void
+    let themeColor: Color
+    var onAccept: () -> Void
+    var onReject: () -> Void
+    var onOpenProfile: () -> Void
     @EnvironmentObject var languageSettings: AppLanguageSettings
 
+    private var displayName: String {
+        request.nickname ?? request.email ?? L10n.raw("用户", "User", lang: languageSettings.current)
+    }
+
     var body: some View {
-        HStack(spacing: 14) {
-            avatarView(url: request.avatar_url, fallbackName: request.nickname ?? request.email ?? "?")
-            VStack(alignment: .leading, spacing: 4) {
-                Text(request.nickname ?? request.email ?? L10n.raw("用户", "User", lang: languageSettings.current))
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.primary)
-                Text(L10n.raw("请求添加你为好友", "Wants to add you as friend", lang: languageSettings.current))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+        VStack(alignment: .leading, spacing: 14) {
+            Button(action: onOpenProfile) {
+                HStack(spacing: 12) {
+                    friendAvatar(url: request.avatar_url, name: displayName, size: 52, themeColor: themeColor)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(displayName)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(.primary)
+                        Text(L10n.raw("请求添加你为好友", "Wants to add you", lang: languageSettings.current))
+                            .font(.system(size: 13))
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.secondary)
+                }
             }
-            Spacer()
-            HStack(spacing: 8) {
-                Button(L10n.raw("拒绝", "Reject", lang: languageSettings.current)) { onReject() }
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color(.secondarySystemFill))
-                    .cornerRadius(8)
-                    // List 行内多个 Button 必须用 plain，否则点任一按钮会同时触发所有按钮（且保留自定义文字色）
-                    .buttonStyle(.plain)
-                Button(L10n.raw("接受", "Accept", lang: languageSettings.current)) { onAccept() }
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(AppTheme.accentGreen)
-                    .cornerRadius(8)
-                    .buttonStyle(.plain)
+            .buttonStyle(.plain)
+
+            HStack(spacing: 10) {
+                Button(action: onReject) {
+                    Text(L10n.raw("拒绝", "Reject", lang: languageSettings.current))
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color(.secondarySystemFill))
+                        )
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onAccept) {
+                    Text(L10n.raw("接受", "Accept", lang: languageSettings.current))
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(themeColor)
+                        )
+                }
+                .buttonStyle(.plain)
             }
         }
-        .padding(.vertical, 10)
-        .padding(.horizontal, 4)
+        .padding(16)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(AppTheme.cardBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(Color.black.opacity(0.04), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.04), radius: 10, x: 0, y: 4)
     }
 }
 
-struct FriendRequestOutgoingRow: View {
+private struct OutgoingRequestCard: View {
     let request: Friendship
+    let themeColor: Color
     @EnvironmentObject var languageSettings: AppLanguageSettings
 
+    private var displayName: String {
+        request.nickname ?? request.email ?? L10n.raw("用户", "User", lang: languageSettings.current)
+    }
+
     var body: some View {
-        HStack(spacing: 14) {
-            avatarView(url: request.avatar_url, fallbackName: request.nickname ?? request.email ?? "?")
+        HStack(spacing: 12) {
+            friendAvatar(url: request.avatar_url, name: displayName, size: 48, themeColor: themeColor)
             VStack(alignment: .leading, spacing: 4) {
-                Text(request.nickname ?? request.email ?? L10n.raw("用户", "User", lang: languageSettings.current))
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.primary)
-                Text(L10n.raw("待对方通过", "Waiting for acceptance", lang: languageSettings.current))
-                    .font(.caption)
+                Text(displayName)
+                    .font(.system(size: 15, weight: .semibold))
+                Text(L10n.raw("等待对方通过", "Waiting for acceptance", lang: languageSettings.current))
+                    .font(.system(size: 12))
                     .foregroundColor(.orange)
             }
             Spacer()
-            Image(systemName: "clock.arrow.circlepath")
-                .font(.system(size: 18))
-                .foregroundColor(.secondary)
+            Text(L10n.raw("待通过", "Pending", lang: languageSettings.current))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(.orange)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.12))
+                .clipShape(Capsule())
         }
-        .padding(.vertical, 10)
-        .padding(.horizontal, 4)
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(AppTheme.cardBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.black.opacity(0.04), lineWidth: 1)
+        )
     }
 }
 
 @ViewBuilder
-private func avatarView(url: String?, fallbackName: String) -> some View {
-    if let avatarUrl = url, !avatarUrl.isEmpty, let u = URL(string: avatarUrl) {
-        SecureAsyncImage(url: u) { image in
-            image.resizable().aspectRatio(contentMode: .fill)
-        } placeholder: {
-            Circle()
-                .fill(AppTheme.tertiaryBackground)
-                .overlay(Text(fallbackName.prefix(1).uppercased()).font(.system(size: 18, weight: .semibold)).foregroundColor(.secondary))
+private func friendAvatar(url: String?, name: String, size: CGFloat, themeColor: Color) -> some View {
+    PreviewableAvatar(urlString: url, activation: .longPress) {
+        ZStack {
+            if let avatarUrl = url, !avatarUrl.isEmpty, let u = URL(string: avatarUrl) {
+                SecureAsyncImage(url: u) { image in
+                    image.resizable().aspectRatio(contentMode: .fill)
+                } placeholder: {
+                    Circle()
+                        .fill(themeColor.opacity(0.12))
+                        .overlay(
+                            Text(name.prefix(1).uppercased())
+                                .font(.system(size: size * 0.36, weight: .semibold))
+                                .foregroundColor(themeColor)
+                        )
+                }
+                .frame(width: size, height: size)
+                .clipShape(Circle())
+            } else {
+                Circle()
+                    .fill(
+                        LinearGradient(
+                            colors: [themeColor.opacity(0.85), themeColor.opacity(0.55)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: size, height: size)
+                    .overlay(
+                        Text(name.prefix(1).uppercased())
+                            .font(.system(size: size * 0.36, weight: .bold))
+                            .foregroundColor(.white)
+                    )
+            }
         }
-        .frame(width: 48, height: 48)
-        .clipShape(Circle())
-    } else {
-        Circle()
-            .fill(AppTheme.tertiaryBackground)
-            .frame(width: 48, height: 48)
-            .overlay(Text(fallbackName.prefix(1).uppercased()).font(.system(size: 18, weight: .semibold)).foregroundColor(.secondary))
+        .overlay(
+            Circle()
+                .stroke(themeColor.opacity(0.18), lineWidth: 1.5)
+        )
     }
 }
+
+// MARK: - Add Friend
 
 struct AddFriendView: View {
     @ObservedObject var viewModel: FriendsViewModel
@@ -427,27 +782,30 @@ struct AddFriendView: View {
     }
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    Button {
-                        showQRScanner = true
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "qrcode.viewfinder")
-                            Text(L10n.raw("扫一扫", "Scan QR", lang: languageSettings.current))
-                        }
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundColor(AppTheme.accentGreen)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(Color(.secondarySystemFill))
-                        .cornerRadius(10)
+                Button {
+                    showQRScanner = true
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "qrcode.viewfinder")
+                        Text(L10n.raw("扫一扫添加好友", "Scan QR to add", lang: languageSettings.current))
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.secondary)
                     }
-                    .buttonStyle(.plain)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(AppTheme.accentGreen)
+                    .padding(14)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(AppTheme.accentGreen.opacity(0.1))
+                    )
                 }
+                .buttonStyle(.plain)
                 .padding(.horizontal, 16)
-                .padding(.bottom, 4)
+                .padding(.top, 12)
 
                 HStack(spacing: 12) {
                     Image(systemName: "magnifyingglass")
@@ -461,13 +819,13 @@ struct AddFriendView: View {
                     Button(L10n.raw("搜索", "Search", lang: languageSettings.current)) {
                         viewModel.searchUsers(query: searchText)
                     }
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(AppTheme.accentGreen)
                     .disabled(searchText.count < 2)
                 }
                 .padding(12)
                 .background(Color(.secondarySystemFill))
-                .cornerRadius(10)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
                 .onChange(of: searchText) { newValue in
@@ -493,26 +851,15 @@ struct AddFriendView: View {
                     } else {
                         ForEach(viewModel.searchResults) { user in
                             HStack(spacing: 14) {
-                                if let avatarUrl = user.avatar_url, !avatarUrl.isEmpty, let url = URL(string: avatarUrl) {
-                                    SecureAsyncImage(url: url) { image in
-                                        image.resizable().aspectRatio(contentMode: .fill)
-                                    } placeholder: {
-                                        Circle()
-                                            .fill(AppTheme.tertiaryBackground)
-                                            .overlay(Text((user.nickname ?? user.email ?? "U").prefix(1).uppercased()).font(.system(size: 18, weight: .semibold)).foregroundColor(.secondary))
-                                    }
-                                    .frame(width: 52, height: 52)
-                                    .clipShape(Circle())
-                                } else {
-                                    Circle()
-                                        .fill(AppTheme.tertiaryBackground)
-                                        .frame(width: 52, height: 52)
-                                        .overlay(Text((user.nickname ?? user.email ?? "U").prefix(1).uppercased()).font(.system(size: 18, weight: .semibold)).foregroundColor(.secondary))
-                                }
+                                friendAvatar(
+                                    url: user.avatar_url,
+                                    name: user.nickname ?? user.email ?? "U",
+                                    size: 48,
+                                    themeColor: AppTheme.accentGreen
+                                )
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(user.nickname ?? user.email ?? L10n.raw("用户", "User", lang: languageSettings.current))
                                         .font(.system(size: 16, weight: .semibold))
-                                        .foregroundColor(.primary)
                                     if let email = user.email {
                                         Text(email)
                                             .font(.system(size: 13))
@@ -541,20 +888,22 @@ struct AddFriendView: View {
                                     Button(L10n.raw("添加", "Add", lang: languageSettings.current)) {
                                         viewModel.sendFriendRequest(friendId: user.id)
                                     }
-                                    .font(.system(size: 14, weight: .medium))
+                                    .font(.system(size: 14, weight: .semibold))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 8)
                                     .background(AppTheme.accentGreen)
-                                    .cornerRadius(10)
+                                    .clipShape(Capsule())
+                                    .buttonStyle(.plain)
                                 }
                             }
-                            .padding(.vertical, 10)
+                            .padding(.vertical, 6)
                         }
                     }
                 }
                 .listStyle(.insetGrouped)
             }
+            .background(AppTheme.background.ignoresSafeArea())
             .navigationTitle(L10n.raw("添加好友", "Add Friend", lang: languageSettings.current))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -602,8 +951,8 @@ struct AddFriendView: View {
                     .foregroundColor(.white)
                     .padding(.horizontal, 20)
                     .padding(.vertical, 12)
-                    .background(Color.green)
-                    .cornerRadius(10)
+                    .background(AppTheme.accentGreen)
+                    .clipShape(Capsule())
                     .padding(.top, 8)
                 Spacer()
             }
@@ -613,7 +962,10 @@ struct AddFriendView: View {
 }
 
 #Preview {
-    FriendsView()
-        .environmentObject(FriendsViewModel())
-        .environmentObject(AppLanguageSettings())
+    NavigationStack {
+        FriendsView()
+            .environmentObject(FriendsViewModel())
+            .environmentObject(AuthViewModel())
+            .environmentObject(AppLanguageSettings())
+    }
 }

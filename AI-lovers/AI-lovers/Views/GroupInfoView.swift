@@ -14,6 +14,12 @@ struct GroupInfoView: View {
     @State private var showRemoveAlert = false
     @State private var isRemoving = false
     @State private var showInviteSheet = false
+    @State private var editingName = false
+    @State private var draftName = ""
+    @State private var draftAnnouncement = ""
+    @State private var isSavingMeta = false
+    @State private var memberToMute: GroupMemberInfo?
+    @State private var showMuteAlert = false
 
     private var themeColor: Color {
         Color(hex: authViewModel.currentUser?.theme_color ?? "#07C160")
@@ -41,8 +47,37 @@ struct GroupInfoView: View {
                                     .frame(width: 64, height: 64)
                             }
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(info.group.name)
-                                    .font(AppTheme.Typography.title3)
+                                if editingName && canEditGroup(in: info) {
+                                    TextField(L10n.raw("群名称", "Group name", lang: languageSettings.current), text: $draftName)
+                                        .font(AppTheme.Typography.title3)
+                                    HStack {
+                                        Button(L10n.raw("保存", "Save", lang: languageSettings.current)) {
+                                            Task { await saveGroupName() }
+                                        }
+                                        .disabled(isSavingMeta || draftName.trimmingCharacters(in: .whitespaces).isEmpty)
+                                        Button(L10n.raw("取消", "Cancel", lang: languageSettings.current)) {
+                                            editingName = false
+                                            draftName = info.group.name
+                                        }
+                                    }
+                                    .font(.caption)
+                                } else {
+                                    HStack {
+                                        Text(info.group.name)
+                                            .font(AppTheme.Typography.title3)
+                                        if canEditGroup(in: info) {
+                                            Button {
+                                                draftName = info.group.name
+                                                editingName = true
+                                            } label: {
+                                                Image(systemName: "pencil")
+                                                    .font(.caption)
+                                                    .foregroundColor(themeColor)
+                                            }
+                                            .buttonStyle(.borderless)
+                                        }
+                                    }
+                                }
                                 Text(L10n.raw("\(info.members.count) 人", "\(info.members.count) members", lang: languageSettings.current))
                                     .font(AppTheme.Typography.caption)
                                     .foregroundColor(.secondary)
@@ -50,6 +85,26 @@ struct GroupInfoView: View {
                             Spacer()
                         }
                         .padding(.vertical, 8)
+                    }
+
+                    Section(L10n.raw("群公告", "Announcement", lang: languageSettings.current)) {
+                        if canEditGroup(in: info) {
+                            TextField(
+                                L10n.raw("填写群公告", "Write announcement", lang: languageSettings.current),
+                                text: $draftAnnouncement,
+                                axis: .vertical
+                            )
+                            .lineLimit(2...5)
+                            Button(L10n.raw("保存公告", "Save announcement", lang: languageSettings.current)) {
+                                Task { await saveAnnouncement() }
+                            }
+                            .disabled(isSavingMeta)
+                        } else {
+                            Text(info.group.announcement?.isEmpty == false
+                                  ? (info.group.announcement ?? "")
+                                  : L10n.raw("暂无公告", "No announcement", lang: languageSettings.current))
+                                .foregroundColor(info.group.announcement?.isEmpty == false ? .primary : .secondary)
+                        }
                     }
 
                     Section(L10n.raw("群成员", "Members", lang: languageSettings.current)) {
@@ -75,8 +130,15 @@ struct GroupInfoView: View {
                                         .font(.system(size: 40))
                                         .foregroundColor(.gray)
                                 }
-                                Text(m.nickname ?? "\(m.user_id)")
-                                    .font(.body)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(m.nickname ?? "\(m.user_id)")
+                                        .font(.body)
+                                    if m.is_muted == true {
+                                        Text(L10n.raw("已禁言", "Muted", lang: languageSettings.current))
+                                            .font(.caption2)
+                                            .foregroundColor(.orange)
+                                    }
+                                }
                                 if m.user_id == authViewModel.currentUser?.id {
                                     Text(L10n.raw("我", "Me", lang: languageSettings.current))
                                         .font(.caption)
@@ -86,6 +148,18 @@ struct GroupInfoView: View {
                                 Text(roleLabel(m.role))
                                     .font(.caption)
                                     .foregroundColor(.secondary)
+                                if canMute(member: m, in: info) {
+                                    Button {
+                                        memberToMute = m
+                                        showMuteAlert = true
+                                    } label: {
+                                        Text(m.is_muted == true
+                                              ? L10n.raw("解除禁言", "Unmute", lang: languageSettings.current)
+                                              : L10n.raw("禁言", "Mute", lang: languageSettings.current))
+                                            .font(.caption)
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
                                 if canRemove(member: m, in: info) {
                                     Button(role: .destructive) {
                                         memberToRemove = m
@@ -146,6 +220,19 @@ struct GroupInfoView: View {
                 Text(L10n.raw("确定将 \(m.nickname ?? "\(m.user_id)") 移出群聊？", "Remove \(m.nickname ?? "\(m.user_id)") from the group?", lang: languageSettings.current))
             }
         }
+        .alert(L10n.raw("禁言成员", "Mute member", lang: languageSettings.current), isPresented: $showMuteAlert) {
+            Button(L10n.t(.cancel, lang: languageSettings.current), role: .cancel) {}
+            Button(L10n.raw("确认", "Confirm", lang: languageSettings.current)) {
+                Task { await muteMember() }
+            }
+        } message: {
+            if let m = memberToMute {
+                let willMute = m.is_muted != true
+                Text(willMute
+                      ? L10n.raw("禁言 \(m.nickname ?? "\(m.user_id)")？", "Mute \(m.nickname ?? "\(m.user_id)")?", lang: languageSettings.current)
+                      : L10n.raw("解除 \(m.nickname ?? "\(m.user_id)") 的禁言？", "Unmute \(m.nickname ?? "\(m.user_id)")?", lang: languageSettings.current))
+            }
+        }
         .onAppear {
             loadGroup()
         }
@@ -195,6 +282,19 @@ struct GroupInfoView: View {
         return myMember.role == "owner" || myMember.role == "admin"
     }
 
+    private func canEditGroup(in info: GroupInfoResponse) -> Bool {
+        canInviteMembers(in: info)
+    }
+
+    private func canMute(member: GroupMemberInfo, in info: GroupInfoResponse) -> Bool {
+        guard let myId = authViewModel.currentUser?.id else { return false }
+        guard member.user_id != myId, member.role != "owner" else { return false }
+        guard let myMember = info.members.first(where: { $0.user_id == myId }) else { return false }
+        if myMember.role == "owner" { return true }
+        if myMember.role == "admin" && member.role == "member" { return true }
+        return false
+    }
+
     private func canRemove(member: GroupMemberInfo, in info: GroupInfoResponse) -> Bool {
         guard let myId = authViewModel.currentUser?.id else { return false }
         guard member.user_id != myId, member.role != "owner" else { return false }
@@ -208,11 +308,55 @@ struct GroupInfoView: View {
         guard let gid = session.group_id else { return }
         Task {
             do {
-                groupInfo = try await APIService.shared.getGroupAsync(groupId: gid)
+                let info = try await APIService.shared.getGroupAsync(groupId: gid)
+                groupInfo = info
+                draftAnnouncement = info.group.announcement ?? ""
+                draftName = info.group.name
             } catch {
                 errorMessage = error.localizedDescription
             }
             isLoading = false
+        }
+    }
+
+    private func saveGroupName() async {
+        guard let gid = session.group_id else { return }
+        let name = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        isSavingMeta = true
+        defer { isSavingMeta = false }
+        do {
+            groupInfo = try await APIService.shared.updateGroupAsync(groupId: gid, name: name)
+            editingName = false
+            NotificationCenter.default.post(name: NSNotification.Name("SessionUpdated"), object: nil)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func saveAnnouncement() async {
+        guard let gid = session.group_id else { return }
+        isSavingMeta = true
+        defer { isSavingMeta = false }
+        do {
+            groupInfo = try await APIService.shared.updateGroupAsync(
+                groupId: gid,
+                announcement: draftAnnouncement
+            )
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func muteMember() async {
+        guard let gid = session.group_id, let target = memberToMute else { return }
+        let muted = target.is_muted != true
+        do {
+            _ = try await APIService.shared.muteGroupMemberAsync(groupId: gid, userId: target.user_id, muted: muted)
+            memberToMute = nil
+            loadGroup()
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 

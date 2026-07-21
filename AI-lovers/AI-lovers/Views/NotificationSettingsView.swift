@@ -7,6 +7,7 @@ struct NotificationSettingsView: View {
     @State private var settings: NotificationSettings
     @State private var authorizationStatus: UNAuthorizationStatus = .notDetermined
     @State private var showPermissionAlert = false
+    @State private var selectedRingtone: CallRingtoneOption = CallRingtonePlayer.shared.selectedRingtone
     
     init() {
         _settings = State(initialValue: NotificationService.shared.getSettings())
@@ -131,11 +132,47 @@ struct NotificationSettingsView: View {
                     Text(L10n.raw("通知样式", "Notification Style", lang: languageSettings.current))
                 }
             }
+
+            Section {
+                ForEach(CallRingtoneOption.allCases) { option in
+                    Button {
+                        selectedRingtone = option
+                        CallRingtonePlayer.shared.selectedRingtone = option
+                        CallRingtonePlayer.shared.preview(option)
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(option.title(langIsEnglish: L10n.effectiveLanguage(from: languageSettings.current) == .en))
+                                    .foregroundColor(.primary)
+                                Text(L10n.raw("来电持续循环播放", "Loops while ringing", lang: languageSettings.current))
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            if selectedRingtone == option {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundColor(.green)
+                            } else {
+                                Image(systemName: "play.circle")
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                }
+            } header: {
+                Text(L10n.raw("通话铃声", "Call Ringtone", lang: languageSettings.current))
+            } footer: {
+                Text(L10n.raw("来电时将持续响铃并震动，直到接听或挂断。点选可试听。", "Incoming calls ring and vibrate until answered or declined. Tap to preview.", lang: languageSettings.current))
+            }
         }
         .navigationTitle(L10n.raw("通知设置", "Notification Settings", lang: languageSettings.current))
         .navigationBarTitleDisplayMode(.inline)
+        .hidesMainTabBar()
         .task {
             await updateAuthorizationStatus()
+        }
+        .onDisappear {
+            CallRingtonePlayer.shared.stop()
         }
         .alert(L10n.raw("无法打开设置", "Cannot Open Settings", lang: languageSettings.current), isPresented: $showPermissionAlert) {
             Button(L10n.raw("前往系统设置", "Open System Settings", lang: languageSettings.current)) {

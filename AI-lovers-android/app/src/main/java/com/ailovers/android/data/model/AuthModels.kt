@@ -59,6 +59,18 @@ data class VerifyCodeResponse(
     val verified: Boolean
 )
 
+data class SendCodeRequest(
+    val email: String?,
+    val phone: String? = null,
+    val type: String = "email",
+    val lang: String? = null
+)
+
+data class SendCodeResponse(
+    val message: String,
+    val code: String? = null
+)
+
 /**
  * 忘记密码请求模型
  */
@@ -79,9 +91,9 @@ data class ResetPasswordRequest(
  * 验证令牌响应模型
  */
 data class VerifyTokenResponse(
-    val message: String,
-    val valid: Boolean,
-    val user: User?
+    val message: String? = null,
+    val valid: Boolean = false,
+    val user: User? = null
 )
 
 /**
@@ -89,10 +101,19 @@ data class VerifyTokenResponse(
  */
 data class User(
     val id: Int,
-    val email: String,
+    val email: String?,
     val nickname: String?,
-    val avatar_url: String?
-)
+    val avatar_url: String?,
+    val theme_color: String? = null,
+    val chat_background: String? = null,
+    val chat_background_opacity: Double? = null,
+    val created_at: String? = null
+) {
+    val displayName: String
+        get() = nickname?.takeIf { it.isNotBlank() }
+            ?: email?.substringBefore("@")?.takeIf { it.isNotBlank() }
+            ?: "用户"
+}
 
 /**
  * 用户资料响应模型

@@ -1,0 +1,12 @@
+{
+  "modelVersion": "5.0.0",
+  "name": "ailovers-harmony",
+  "version": "1.0.0",
+  "description": "浮生寰语 / VanishWord HarmonyOS NEXT client",
+  "main": "",
+  "author": "milkyway",
+  "license": "UNLICENSED",
+  "dependencies": {},
+  "devDependencies": {},
+  "dynamicDependencies": {}
+}

@@ -125,6 +125,7 @@ struct PersonalQRCodeView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle(L10n.raw("我的二维码", "My QR Code", lang: languageSettings.current))
         .navigationBarTitleDisplayMode(.inline)
+        .hidesMainTabBar()
         .task(id: userId) {
             await loadQRImage()
         }

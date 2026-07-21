@@ -1,10 +1,11 @@
 const { pool } = require('../config/database');
 const jwt = require('jsonwebtoken');
 const { sendMessagePush, formatMessagePushBody } = require('../services/push');
+const { isSessionMuted } = require('../utils/helpers');
 
 async function fanoutGroupMessage(io, baseUrl, groupId, senderId, message, senderName) {
   const [members] = await pool.execute(
-    'SELECT gm.user_id, u.apns_device_token FROM group_members gm JOIN users u ON u.id = gm.user_id WHERE gm.group_id = ?',
+    'SELECT gm.user_id, u.apns_device_token, u.apns_env, u.apns_bundle_id FROM group_members gm JOIN users u ON u.id = gm.user_id WHERE gm.group_id = ?',
     [groupId]
   );
   const [[groupRow]] = await pool.execute('SELECT name FROM `groups` WHERE id = ?', [groupId]);
@@ -23,6 +24,7 @@ async function fanoutGroupMessage(io, baseUrl, groupId, senderId, message, sende
     io.to(`user_${uid}`).emit('new_message', memberMessage);
 
     try {
+      if (await isSessionMuted(uid, sess.id)) continue;
       const pushResult = await sendMessagePush(row.apns_device_token, {
         title: groupName,
         body: `${senderName}: ${msgBody}`,
@@ -30,6 +32,10 @@ async function fanoutGroupMessage(io, baseUrl, groupId, senderId, message, sende
         senderId,
         messageId: message.id,
         groupId,
+        senderAvatar: message.sender_avatar || null,
+        senderName,
+        apnsEnv: row.apns_env,
+        bundleId: row.apns_bundle_id,
       });
       if (pushResult.ok) {
         console.log('📡 [Backend] ✅ Socket 群聊 APNs → user', uid);
@@ -62,6 +68,27 @@ function normalizeUrl(baseUrl, url) {
   return url;
 }
 
+function toIso(value) {
+  if (value == null) return value;
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === 'string') {
+    const s = value.trim();
+    if (!s) return value;
+    if (/[zZ]|[+-]\d{2}:?\d{2}$/.test(s)) {
+      const d = new Date(s);
+      if (!Number.isNaN(d.getTime())) return d.toISOString();
+    }
+    const m = s.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(\.\d+)?$/);
+    if (m) {
+      const d = new Date(`${m[1]}T${m[2]}${m[3] || ''}+08:00`);
+      if (!Number.isNaN(d.getTime())) return d.toISOString();
+    }
+    const d = new Date(s);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
+  return value;
+}
+
 function normalizeMessage(baseUrl, message) {
   if (!message) return message;
   message.is_ai_generated = Boolean(message.is_ai_generated);
@@ -69,6 +96,7 @@ function normalizeMessage(baseUrl, message) {
   message.sender_avatar = normalizeUrl(baseUrl, message.sender_avatar);
   message.file_url = normalizeUrl(baseUrl, message.file_url);
   message.thumbnail_url = normalizeUrl(baseUrl, message.thumbnail_url);
+  if (message.created_at != null) message.created_at = toIso(message.created_at);
   return message;
 }
 
@@ -157,6 +185,18 @@ function socketHandler(io) {
         const sessionRow = sessions[0];
         const isGroup = sessionRow.chat_type === 'group';
         const groupId = sessionRow.group_id ? parseInt(sessionRow.group_id, 10) : null;
+
+        // 群聊禁言：仅在本路径真正插入消息时拦截（HTTP 已存则只转发）
+        if (!message_id && isGroup && groupId) {
+          const [muteRows] = await pool.execute(
+            `SELECT is_muted FROM group_members WHERE group_id = ? AND user_id = ? LIMIT 1`,
+            [groupId, socket.userId]
+          );
+          if (muteRows.length && Number(muteRows[0].is_muted) === 1) {
+            socket.emit('error', { message: '你已被禁言', code: 'GROUP_MUTED' });
+            return;
+          }
+        }
 
         // 如果已经通过HTTP API保存消息，只做转发
         if (message_id) {
@@ -300,28 +340,44 @@ function socketHandler(io) {
 
             // 真实聊天：通过 Socket 路径发送消息时，同样给接收者发 APNs 推送
             try {
-              const [rows] = await pool.execute(
-                'SELECT apns_device_token FROM users WHERE id = ?',
-                [rid]
-              );
-              const deviceToken = rows[0]?.apns_device_token;
-              const senderName = socket.user?.nickname || '有人';
-              const body = formatMessagePushBody({ content, message_type: 'text' });
-
-              const pushResult = await sendMessagePush(deviceToken, {
-                title: senderName,
-                body,
-                sessionId: receiverSessionId,
-                senderId: socket.userId,
-                messageId: receiverMessageId,
-              });
-
-              if (pushResult.ok) {
-                console.log('📡 [Backend] ✅ 已通过 Socket 路径向接收者发送 APNs 推送');
-              } else if (pushResult.skipped) {
-                console.log('📡 [Backend] 跳过 APNs (socket):', pushResult.reason || '');
+              if (await isSessionMuted(rid, receiverSessionId)) {
+                console.log('📡 [Backend] 跳过 APNs (socket): 接收方已免打扰');
               } else {
-                console.log('📡 [Backend] APNs 推送失败 (socket):', pushResult.error || pushResult.failed);
+                const [rows] = await pool.execute(
+                  'SELECT apns_device_token, apns_env, apns_bundle_id, avatar_url FROM users WHERE id = ?',
+                  [socket.userId]
+                );
+                const [recvRows] = await pool.execute(
+                  'SELECT apns_device_token, apns_env, apns_bundle_id FROM users WHERE id = ?',
+                  [rid]
+                );
+                const deviceToken = recvRows[0]?.apns_device_token;
+                const senderName = socket.user?.nickname || '有人';
+                const body = formatMessagePushBody({ content, message_type: 'text' });
+                let senderAvatar = rows[0]?.avatar_url || null;
+                if (senderAvatar && String(senderAvatar).startsWith('/') && baseUrl) {
+                  senderAvatar = `${baseUrl}${senderAvatar}`;
+                }
+
+                const pushResult = await sendMessagePush(deviceToken, {
+                  title: senderName,
+                  body,
+                  sessionId: receiverSessionId,
+                  senderId: socket.userId,
+                  messageId: receiverMessageId,
+                  senderAvatar,
+                  senderName,
+                  apnsEnv: recvRows[0]?.apns_env,
+                  bundleId: recvRows[0]?.apns_bundle_id,
+                });
+
+                if (pushResult.ok) {
+                  console.log('📡 [Backend] ✅ 已通过 Socket 路径向接收者发送 APNs 推送');
+                } else if (pushResult.skipped) {
+                  console.log('📡 [Backend] 跳过 APNs (socket):', pushResult.reason || '');
+                } else {
+                  console.log('📡 [Backend] APNs 推送失败 (socket):', pushResult.error || pushResult.failed);
+                }
               }
             } catch (e) {
               console.warn('📡 [Backend] APNs 推送异常 (socket):', e.message);
@@ -388,6 +444,58 @@ function socketHandler(io) {
       });
     });
 
+    // 直播间频道（评论/连麦）
+    socket.on('join_live', async (liveId) => {
+      try {
+        const id = parseInt(liveId, 10);
+        if (!Number.isFinite(id)) return;
+        const [rows] = await pool.execute(
+          `SELECT id FROM live_rooms WHERE id = ? AND status = 'live'`,
+          [id]
+        );
+        if (!rows[0]) {
+          socket.emit('error', { message: '直播不存在或已结束' });
+          return;
+        }
+        socket.join(`live_${id}`);
+      } catch (e) {
+        console.warn('join_live:', e.message);
+      }
+    });
+
+    socket.on('leave_live', (liveId) => {
+      const id = parseInt(liveId, 10);
+      if (Number.isFinite(id)) socket.leave(`live_${id}`);
+    });
+
+    socket.on('live_mic_request', async (data) => {
+      try {
+        const liveId = parseInt(data?.live_id, 10);
+        if (!Number.isFinite(liveId)) return;
+        const [rooms] = await pool.execute(
+          `SELECT host_user_id, guest_user_id, status FROM live_rooms WHERE id = ?`,
+          [liveId]
+        );
+        const room = rooms[0];
+        if (!room || room.status !== 'live') return;
+        if (room.host_user_id === socket.userId) return;
+        if (room.guest_user_id) {
+          socket.emit('live_mic_reject', { live_id: liveId, reason: 'busy' });
+          return;
+        }
+        const payload = {
+          live_id: liveId,
+          user_id: socket.userId,
+          nickname: socket.user.nickname,
+          avatar_url: socket.user.avatar_url || null,
+        };
+        io.to(`user_${room.host_user_id}`).emit('live_mic_request', payload);
+        io.to(`live_${liveId}`).emit('live_mic_request', payload);
+      } catch (e) {
+        console.warn('live_mic_request:', e.message);
+      }
+    });
+
     // 断开连接
     socket.on('disconnect', () => {
       console.log(`用户 ${socket.user.nickname} (${socket.userId}) 已断开连接`);
@@ -401,4 +509,17 @@ function socketHandler(io) {
   });
 }
 
-module.exports = socketHandler;
+function isUserOnline(userId) {
+  const id = typeof userId === 'string' ? parseInt(userId, 10) : userId;
+  if (!Number.isFinite(id)) return onlineUsers.has(userId);
+  return onlineUsers.has(id);
+}
+
+function getOnlineUserIds() {
+  return Array.from(onlineUsers.keys());
+}
+
+module.exports = { socketHandler, isUserOnline, getOnlineUserIds };
+module.exports.socketHandler = socketHandler;
+module.exports.isUserOnline = isUserOnline;
+module.exports.getOnlineUserIds = getOnlineUserIds;

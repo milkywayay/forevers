@@ -1,0 +1,11 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "浮生寰语鸿蒙入口模块" },
+    { "name": "EntryAbility_desc", "value": "浮生寰语主 Ability" },
+    { "name": "EntryAbility_label", "value": "浮生寰语" },
+    { "name": "perm_camera", "value": "用于拍摄动态和头像" },
+    { "name": "perm_mic", "value": "用于发送语音消息" },
+    { "name": "perm_location", "value": "用于发布动态时附带位置" },
+    { "name": "perm_media", "value": "用于选择相册图片与视频" }
+  ]
+}

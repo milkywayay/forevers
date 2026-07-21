@@ -1,5 +1,8 @@
 package com.ailovers.android.data.model
 
+import android.os.Parcelable
+import kotlinx.parcelize.Parcelize
+
 /**
  * 聊天会话响应模型
  */
@@ -17,23 +20,54 @@ data class ChatSessionResponse(
 /**
  * 聊天会话模型
  */
+@Parcelize
 data class ChatSession(
     val id: Int,
     val user_id: Int,
-    val chat_type: String, // real, ai_continue, virtual
+    val chat_type: String, // real, ai_continue, virtual, group
     val target_user_id: Int?,
     val virtual_character_id: Int?,
+    val group_id: Int? = null,
     val title: String?,
     val last_message_at: String?,
     val created_at: String,
     val updated_at: String,
-    
-    // 关联数据
-    val target_user: User?,
-    val virtual_character: VirtualCharacter?,
-    val last_message: Message?,
-    val unread_count: Int?
-)
+    val target_nickname: String? = null,
+    val target_avatar: String? = null,
+    val target_email: String? = null,
+    val virtual_character_name: String? = null,
+    val virtual_character_avatar: String? = null,
+    val group_name: String? = null,
+    val group_avatar: String? = null,
+    val last_message: String? = null,
+    val unread_count: Int? = null
+) : Parcelable {
+    val displayTitle: String
+        get() {
+            if (!title.isNullOrBlank() && title != "新对话") return title
+            if (chat_type == "group" && !group_name.isNullOrBlank()) return group_name
+            if (chat_type == "virtual" && !virtual_character_name.isNullOrBlank()) return virtual_character_name
+            if ((chat_type == "real" || chat_type == "ai_continue") && !target_nickname.isNullOrBlank()) {
+                return target_nickname
+            }
+            return "用户"
+        }
+
+    val displayAvatar: String?
+        get() = when (chat_type) {
+            "group" -> group_avatar
+            "virtual" -> virtual_character_avatar
+            else -> target_avatar
+        }
+
+    val typeBadgeLabel: String?
+        get() = when (chat_type) {
+            "virtual" -> "虚拟角色"
+            "ai_continue" -> "AI续聊"
+            "group" -> "群聊"
+            else -> null
+        }
+}
 
 /**
  * 创建聊天会话请求模型
@@ -96,6 +130,12 @@ data class SendMessageRequest(
     val file_size: Int?,
     val duration: Int?,
     val reply_to_message_id: Int?
+)
+
+data class GenerateAIReplyRequest(
+    val session_id: Int,
+    val message: String,
+    val reply_to_message_id: Int? = null
 )
 
 /**

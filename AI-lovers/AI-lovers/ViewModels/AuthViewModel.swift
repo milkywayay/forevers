@@ -14,11 +14,16 @@ class AuthViewModel: ObservableObject {
     
     init() {
         checkAuthStatus()
+        observeWeChatAuth()
     }
     
     private static let currentUserCacheKey = "current_user"
     
     func checkAuthStatus() {
+        ServerRegionRouter.ensureResolved()
+        #if DEBUG
+        print("🌐 [API] region=\(APIConfig.activeRegion.rawValue) base=\(APIConfig.currentBaseURL)")
+        #endif
         if let token = UserDefaults.standard.string(forKey: "auth_token"), !token.isEmpty {
             apiService.setToken(token)
             if let cached: User = LocalDataCache.shared.load(User.self, forKey: Self.currentUserCacheKey) {
@@ -33,6 +38,12 @@ class AuthViewModel: ObservableObject {
     func verifyToken() {
         isLoading = true
         apiService.verifyToken()
+            .flatMap { [apiService] response -> AnyPublisher<User, Error> in
+                apiService.getUserProfile()
+                    .map(\.user)
+                    .catch { _ in Just(response.user).setFailureType(to: Error.self) }
+                    .eraseToAnyPublisher()
+            }
             .sink(
                 receiveCompletion: { [weak self] completion in
                     self?.isLoading = false
@@ -41,14 +52,14 @@ class AuthViewModel: ObservableObject {
                         self?.logout()
                     }
                 },
-                receiveValue: { [weak self] response in
-                    LocalDataCache.shared.save(response.user, forKey: Self.currentUserCacheKey)
-                    self?.currentUser = response.user
+                receiveValue: { [weak self] user in
+                    LocalDataCache.shared.save(user, forKey: Self.currentUserCacheKey)
+                    self?.currentUser = user
                     self?.isAuthenticated = true
                     self?.isLoading = false
                     
                     Task { @MainActor in
-                        CurrentUserManager.shared.setCurrentUserId(response.user.id)
+                        CurrentUserManager.shared.setCurrentUserId(user.id)
                     }
                     
                     if let token = UserDefaults.standard.string(forKey: "auth_token"), !token.isEmpty {
@@ -75,26 +86,87 @@ class AuthViewModel: ObservableObject {
                     }
                 },
                 receiveValue: { [weak self] response in
-                    guard let self = self else { return }
-                    LocalDataCache.shared.save(response.user, forKey: Self.currentUserCacheKey)
-                    self.saveAuth(response)
-                    self.currentUser = response.user
-                    self.isAuthenticated = true
-                    SocketService.shared.connect(token: response.token)
-                    Task { @MainActor in
-                        await PushTokenManager.shared.syncToServerIfPossible()
-                    }
-                    // 保存账号
-                    // 登录/注册时email一定存在，使用!强制解包
-                    self.accountManager.saveAccount(
-                        email: response.user.email ?? "",
-                        nickname: response.user.nickname,
-                        avatar_url: response.user.avatar_url,
-                        token: response.token
-                    )
+                    self?.completeLogin(response)
                 }
             )
             .store(in: &cancellables)
+    }
+
+    func loginWithWeChat(code: String) {
+        isLoading = true
+        errorMessage = nil
+
+        apiService.loginWithWeChat(code: code)
+            .sink(
+                receiveCompletion: { [weak self] completion in
+                    self?.isLoading = false
+                    if case .failure(let error) = completion {
+                        self?.handleError(error)
+                    }
+                },
+                receiveValue: { [weak self] response in
+                    self?.completeLogin(response)
+                }
+            )
+            .store(in: &cancellables)
+    }
+
+    func startWeChatLogin(privacyAgreed: Bool) {
+        guard privacyAgreed else {
+            errorMessage = L10n.raw("请先同意隐私政策", "Please agree to the privacy policy first.", lang: L10n.lang)
+            return
+        }
+        guard WeChatBridge.isWeChatInstalled() else {
+            errorMessage = L10n.raw("请先安装微信", "Please install WeChat first.", lang: L10n.lang)
+            return
+        }
+        if !WeChatBridge.requestLogin() {
+            errorMessage = L10n.raw(
+                "无法调起微信，请确认已集成 WechatOpenSDK",
+                "Cannot open WeChat. Please link WechatOpenSDK in Xcode.",
+                lang: L10n.lang
+            )
+        } else {
+            isLoading = true
+            errorMessage = nil
+        }
+    }
+
+    private func observeWeChatAuth() {
+        NotificationCenter.default.publisher(for: .weChatAuthCodeReceived)
+            .compactMap { $0.userInfo?["code"] as? String }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] code in
+                self?.loginWithWeChat(code: code)
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: .weChatAuthFailed)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in
+                self?.isLoading = false
+                let message = notification.userInfo?["message"] as? String
+                    ?? L10n.raw("微信授权失败", "WeChat authorization failed.", lang: L10n.lang)
+                self?.errorMessage = message
+            }
+            .store(in: &cancellables)
+    }
+
+    private func completeLogin(_ response: AuthResponse) {
+        LocalDataCache.shared.save(response.user, forKey: Self.currentUserCacheKey)
+        saveAuth(response)
+        currentUser = response.user
+        isAuthenticated = true
+        SocketService.shared.connect(token: response.token)
+        Task { @MainActor in
+            await PushTokenManager.shared.syncToServerIfPossible()
+        }
+        accountManager.saveAccount(
+            email: response.user.email ?? "",
+            nickname: response.user.nickname,
+            avatar_url: response.user.avatar_url,
+            token: response.token
+        )
     }
     
     @Published var verificationCode: String = ""
@@ -180,27 +252,11 @@ class AuthViewModel: ObservableObject {
                     #if DEBUG
                     print("✅ Registration successful")
                     #endif
-                    guard let self = self else { return }
-                    LocalDataCache.shared.save(response.user, forKey: Self.currentUserCacheKey)
-                    self.saveAuth(response)
-                    self.currentUser = response.user
-                    self.isAuthenticated = true
-                    SocketService.shared.connect(token: response.token)
-                    Task { @MainActor in
-                        await PushTokenManager.shared.syncToServerIfPossible()
-                    }
-                    // 保存账号
-                    // 登录/注册时email一定存在，使用!强制解包
-                    self.accountManager.saveAccount(
-                        email: response.user.email ?? "",
-                        nickname: response.user.nickname,
-                        avatar_url: response.user.avatar_url,
-                        token: response.token
-                    )
+                    self?.completeLogin(response)
                     // 重置验证码状态
-                    self.codeSent = false
-                    self.verificationCode = ""
-                    self.codeCountdown = 0
+                    self?.codeSent = false
+                    self?.verificationCode = ""
+                    self?.codeCountdown = 0
                 }
             )
             .store(in: &cancellables)
@@ -211,6 +267,8 @@ class AuthViewModel: ObservableObject {
         LocalDataCache.shared.remove(forKey: Self.currentUserCacheKey)
         apiService.clearToken()
         SocketService.shared.disconnect()
+        // 登出后按当前设备地域重新选服，便于海外/国内切换账号
+        ServerRegionRouter.resetToDeviceRegion()
         // 清理与当前用户相关的内存状态，避免换号后数据/红点串号
         Task { @MainActor in
             CurrentUserManager.shared.currentUserId = nil

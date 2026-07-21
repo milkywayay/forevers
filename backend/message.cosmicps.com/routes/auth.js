@@ -1,12 +1,15 @@
 const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const validator = require('validator');
 const { pool } = require('../config/database');
+const { ensureDefaultVirtualCharacters } = require('../utils/defaultVirtualCharacters');
 const rateLimit = require('express-rate-limit');
 const notifyService = require('../services/notifyService');
 const verificationCodeService = require('../services/verificationCodeService');
+const wechatAuth = require('../services/wechatAuth');
 
 // 限流说明：
 // - 之前 15min/5 次过于严格，会导致 App 自动 verify / 多次点击登录直接被 429
@@ -14,6 +17,13 @@ const verificationCodeService = require('../services/verificationCodeService');
 function normalizeEmailForRateLimit(req) {
   const email = (req.body?.email ?? req.query?.email ?? '').toString().trim().toLowerCase();
   return email || 'unknown';
+}
+
+/** 优先 body.lang，其次 Accept-Language */
+function resolveRequestLang(req) {
+  const bodyLang = (req.body?.lang ?? req.query?.lang ?? '').toString().trim();
+  if (bodyLang) return bodyLang;
+  return (req.get('Accept-Language') || '').toString();
 }
 
 // 登录限流：每分钟 10 次（按 IP+email）
@@ -131,7 +141,8 @@ router.get('/config-check', (req, res) => {
 // 发送验证码
 router.post('/send-code', codeLimiter, async (req, res) => {
   try {
-    const { email, phone, type = 'email', lang } = req.body;
+    const { email, phone, type = 'email' } = req.body;
+    const lang = resolveRequestLang(req);
 
     // 打印配置信息（用于调试）
     console.log('========== 验证码发送配置检查 ==========');
@@ -181,28 +192,32 @@ router.post('/send-code', codeLimiter, async (req, res) => {
       return res.status(400).json({ error: '类型参数错误，必须是email或sms' });
     }
 
-    // 生成验证码
+    // 生成并发送验证码
     const code = verificationCodeService.generateCode();
-    const identifier = type === 'email' ? email : phone;
     console.log('生成的验证码:', code);
 
-    // 保存验证码
-    const saved = await verificationCodeService.saveCode(identifier, code, type, 10);
-    if (!saved) {
-      console.error('验证码保存失败');
-      return res.status(500).json({ error: '验证码保存失败，请稍后重试' });
-    }
-    console.log('验证码已保存到数据库');
-
-    // 发送验证码
     let sent = false;
     if (type === 'email') {
+      const normalizedEmail = String(email).trim().toLowerCase();
       console.log('\n开始发送邮件验证码...');
-      sent = await notifyService.sendRegisterEmailCode(email, code, lang);
+      const saved = await verificationCodeService.saveCode(normalizedEmail, code, type, 10);
+      if (!saved) {
+        console.error('验证码保存失败');
+        return res.status(500).json({ error: '验证码保存失败，请稍后重试' });
+      }
+      console.log('验证码已保存到数据库');
+      sent = await notifyService.sendRegisterEmailCode(normalizedEmail, code, lang);
       console.log('邮件发送结果:', sent ? '✅ 成功' : '❌ 失败');
     } else {
+      const normalizedPhone = String(phone).trim();
       console.log('\n开始发送短信验证码...');
-      sent = await notifyService.sendRegisterSmsCode(phone, code);
+      const saved = await verificationCodeService.saveCode(normalizedPhone, code, type, 10);
+      if (!saved) {
+        console.error('验证码保存失败');
+        return res.status(500).json({ error: '验证码保存失败，请稍后重试' });
+      }
+      console.log('验证码已保存到数据库');
+      sent = await notifyService.sendRegisterSmsCode(normalizedPhone, code);
       console.log('短信发送结果:', sent ? '✅ 成功' : '❌ 失败');
     }
 
@@ -235,8 +250,18 @@ router.post('/verify-code', verifyCodeLimiter, async (req, res) => {
       return res.status(400).json({ valid: false, error: '邮箱格式不正确' });
     }
     const normalizedEmail = email.trim().toLowerCase();
-    const valid = await verificationCodeService.verifyCode(normalizedEmail, String(code).trim(), 'email');
-    res.json({ valid });
+    const result = await verificationCodeService.verifyCodeDetailed(
+      normalizedEmail,
+      String(code).trim(),
+      'email'
+    );
+    if (!result.ok) {
+      return res.status(400).json({
+        valid: false,
+        error: verificationCodeService.verifyFailureMessage(result.reason, resolveRequestLang(req)),
+      });
+    }
+    res.json({ valid: true });
   } catch (error) {
     console.error('校验验证码错误:', error);
     res.status(500).json({ valid: false, error: '校验失败，请稍后重试' });
@@ -272,17 +297,21 @@ router.post('/register', registerLimiter, async (req, res) => {
       const useSms = verifyType === 'sms' && phone;
       const identifier = useSms ? String(phone).trim() : normalizedEmail;
       const vType = useSms ? 'sms' : 'email';
-      const isValid = await verificationCodeService.verifyCode(identifier, String(code).trim(), vType);
-      if (!isValid) {
-        return res.status(400).json({ error: '验证码错误或已过期' });
+      const result = await verificationCodeService.verifyCodeDetailed(identifier, String(code).trim(), vType);
+      if (!result.ok) {
+        return res.status(400).json({
+          error: verificationCodeService.verifyFailureMessage(result.reason, resolveRequestLang(req)),
+        });
       }
     } else if (code && String(code).trim().length > 0) {
       const useSms = verifyType === 'sms' && phone;
       const identifier = useSms ? String(phone).trim() : normalizedEmail;
       const vType = useSms ? 'sms' : 'email';
-      const isValid = await verificationCodeService.verifyCode(identifier, String(code).trim(), vType);
-      if (!isValid) {
-        return res.status(400).json({ error: '验证码错误或已过期' });
+      const result = await verificationCodeService.verifyCodeDetailed(identifier, String(code).trim(), vType);
+      if (!result.ok) {
+        return res.status(400).json({
+          error: verificationCodeService.verifyFailureMessage(result.reason, resolveRequestLang(req)),
+        });
       }
     }
 
@@ -304,6 +333,13 @@ router.post('/register', registerLimiter, async (req, res) => {
       'INSERT INTO users (email, password_hash, nickname) VALUES (?, ?, ?)',
       [normalizedEmail, passwordHash, nickname || email.split('@')[0]]
     );
+
+    // 新用户发放默认推荐 AI
+    try {
+      await ensureDefaultVirtualCharacters(result.insertId);
+    } catch (e) {
+      console.warn('[Auth] 发放默认 AI 角色失败（不影响注册）:', e.message);
+    }
 
     // 生成JWT token
     const token = jwt.sign(
@@ -348,9 +384,11 @@ router.post('/login', loginLimiter, async (req, res) => {
     const normalizedEmail = email.toLowerCase();
     console.log('🔐 [Auth] 规范化邮箱:', normalizedEmail);
 
-    // 查找用户
+    // 查找用户（含主题/背景，避免登录后资料残缺）
     const [users] = await pool.execute(
-      'SELECT id, email, password_hash, nickname, avatar_url FROM users WHERE email = ?',
+      `SELECT id, email, password_hash, nickname, avatar_url,
+              theme_color, chat_background, chat_background_opacity, created_at
+       FROM users WHERE email = ?`,
       [normalizedEmail]
     );
 
@@ -418,7 +456,8 @@ router.post('/login', loginLimiter, async (req, res) => {
 // 发送重置密码验证码
 router.post('/forgot-password/send-code', codeLimiter, async (req, res) => {
   try {
-    const { email, lang } = req.body;
+    const { email } = req.body;
+    const lang = resolveRequestLang(req);
 
     if (!email) {
       return res.status(400).json({ error: '邮箱不能为空' });
@@ -429,7 +468,7 @@ router.post('/forgot-password/send-code', codeLimiter, async (req, res) => {
     }
 
     // 检查用户是否存在
-    const normalizedEmail = email.toLowerCase();
+    const normalizedEmail = String(email).trim().toLowerCase();
     const [users] = await pool.execute(
       'SELECT id FROM users WHERE email = ?',
       [normalizedEmail]
@@ -488,12 +527,14 @@ router.post('/forgot-password/reset', async (req, res) => {
       return res.status(400).json({ error: '密码长度至少6位' });
     }
 
-    const normalizedEmail = email.toLowerCase();
+    const normalizedEmail = String(email).trim().toLowerCase();
 
     // 验证验证码
-    const isValid = await verificationCodeService.verifyCode(normalizedEmail, code, 'email');
-    if (!isValid) {
-      return res.status(400).json({ error: '验证码错误或已过期' });
+    const result = await verificationCodeService.verifyCodeDetailed(normalizedEmail, code, 'email');
+    if (!result.ok) {
+      return res.status(400).json({
+        error: verificationCodeService.verifyFailureMessage(result.reason, resolveRequestLang(req)),
+      });
     }
 
     // 检查用户是否存在
@@ -543,7 +584,9 @@ router.get('/verify', verifyLimiter, async (req, res) => {
     const decoded = jwt.verify(token, process.env.JWT_SECRET || 'your-secret-key');
 
     const [users] = await pool.execute(
-      'SELECT id, email, nickname, avatar_url FROM users WHERE id = ?',
+      `SELECT id, email, nickname, avatar_url,
+              theme_color, chat_background, chat_background_opacity, created_at
+       FROM users WHERE id = ?`,
       [decoded.userId]
     );
 
@@ -551,12 +594,13 @@ router.get('/verify', verifyLimiter, async (req, res) => {
       return res.status(401).json({ error: '用户不存在' });
     }
 
-    // 如果avatar_url是相对路径，转换为完整URL
     const user = users[0];
-    if (user.avatar_url && user.avatar_url.startsWith('/')) {
-      const protocol = req.protocol;
-      const host = req.get('host');
-      user.avatar_url = `${protocol}://${host}${user.avatar_url}`;
+    user.avatar_url = resolveAvatarUrl(req, user.avatar_url);
+    if (user.chat_background) {
+      user.chat_background = resolveAvatarUrl(req, user.chat_background);
+    }
+    if (user.chat_background_opacity != null) {
+      user.chat_background_opacity = Number(user.chat_background_opacity);
     }
 
     res.json({
@@ -565,6 +609,146 @@ router.get('/verify', verifyLimiter, async (req, res) => {
     });
   } catch (error) {
     res.status(401).json({ error: '无效的认证令牌' });
+  }
+});
+
+function issueAuthToken(userId) {
+  return jwt.sign(
+    { userId },
+    process.env.JWT_SECRET || 'your-secret-key',
+    { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
+  );
+}
+
+function resolveAvatarUrl(req, avatarUrl) {
+  if (avatarUrl && avatarUrl.startsWith('/')) {
+    return `${req.protocol}://${req.get('host')}${avatarUrl}`;
+  }
+  return avatarUrl;
+}
+
+function buildAuthUserPayload(user, req) {
+  return {
+    id: user.id,
+    email: user.email,
+    nickname: user.nickname,
+    avatar_url: resolveAvatarUrl(req, user.avatar_url),
+    theme_color: user.theme_color || '#07C160',
+    chat_background: user.chat_background
+      ? resolveAvatarUrl(req, user.chat_background)
+      : (user.chat_background ?? null),
+    chat_background_opacity:
+      user.chat_background_opacity != null ? Number(user.chat_background_opacity) : 0.18,
+    created_at: user.created_at || null,
+  };
+}
+
+// 微信登录配置（客户端用于判断是否展示按钮）
+router.get('/wechat/config', (req, res) => {
+  res.json({
+    enabled: wechatAuth.isConfigured(),
+    app_id: wechatAuth.appId() || null
+  });
+});
+
+// 微信 OAuth 登录：客户端用 code 换 JWT
+router.post('/wechat', loginLimiter, async (req, res) => {
+  try {
+    const { code } = req.body || {};
+    if (!code || typeof code !== 'string') {
+      return res.status(400).json({ error: '缺少微信授权码' });
+    }
+    if (!wechatAuth.isConfigured()) {
+      return res.status(503).json({ error: '微信登录未配置，请联系管理员' });
+    }
+
+    const tokenData = await wechatAuth.exchangeCode(code);
+    const { openid, unionid, access_token: wxAccessToken } = tokenData;
+
+    let wxProfile = null;
+    try {
+      wxProfile = await wechatAuth.fetchUserInfo(wxAccessToken, openid);
+    } catch (profileErr) {
+      console.warn('[Auth] 微信用户信息获取失败，将使用默认昵称:', profileErr.message);
+    }
+
+    let user = null;
+    const [byOpenid] = await pool.execute(
+      'SELECT id, email, nickname, avatar_url, theme_color, chat_background, chat_background_opacity, created_at FROM users WHERE wechat_openid = ?',
+      [openid]
+    );
+    if (byOpenid.length > 0) {
+      user = byOpenid[0];
+    } else if (unionid) {
+      const [byUnionid] = await pool.execute(
+        'SELECT id, email, nickname, avatar_url, theme_color, chat_background, chat_background_opacity, created_at FROM users WHERE wechat_unionid = ?',
+        [unionid]
+      );
+      if (byUnionid.length > 0) {
+        user = byUnionid[0];
+        await pool.execute(
+          'UPDATE users SET wechat_openid = ?, wechat_unionid = COALESCE(wechat_unionid, ?) WHERE id = ?',
+          [openid, unionid, user.id]
+        );
+      }
+    }
+
+    const nickname = wxProfile?.nickname || `微信用户${String(openid).slice(-6)}`;
+    const avatarUrl = wxProfile?.headimgurl || null;
+
+    if (!user) {
+      const email = `wx_${openid}@wechat.local`;
+      const passwordHash = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10);
+      const [result] = await pool.execute(
+        `INSERT INTO users (email, password_hash, nickname, avatar_url, theme_color, wechat_openid, wechat_unionid)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [email, passwordHash, nickname, avatarUrl, '#07C160', openid, unionid || null]
+      );
+      user = {
+        id: result.insertId,
+        email,
+        nickname,
+        avatar_url: avatarUrl,
+        theme_color: '#07C160'
+      };
+      try {
+        await ensureDefaultVirtualCharacters(result.insertId);
+      } catch (e) {
+        console.warn('[Auth] 微信新用户发放默认 AI 失败:', e.message);
+      }
+    } else {
+      const updates = [];
+      const params = [];
+      if (wxProfile?.nickname && (!user.nickname || user.nickname.startsWith('微信用户'))) {
+        updates.push('nickname = ?');
+        params.push(wxProfile.nickname);
+        user.nickname = wxProfile.nickname;
+      }
+      if (avatarUrl && !user.avatar_url) {
+        updates.push('avatar_url = ?');
+        params.push(avatarUrl);
+        user.avatar_url = avatarUrl;
+      }
+      if (unionid) {
+        updates.push('wechat_unionid = COALESCE(wechat_unionid, ?)');
+        params.push(unionid);
+      }
+      if (updates.length > 0) {
+        params.push(user.id);
+        await pool.execute(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`, params);
+      }
+    }
+
+    const token = issueAuthToken(user.id);
+    res.json({
+      message: '微信登录成功',
+      token,
+      user: buildAuthUserPayload(user, req)
+    });
+  } catch (error) {
+    console.error('[Auth] 微信登录失败:', error);
+    const status = error.status || 500;
+    res.status(status).json({ error: error.message || '微信登录失败，请稍后重试' });
   }
 });
 

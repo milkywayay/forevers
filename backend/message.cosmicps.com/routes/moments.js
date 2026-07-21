@@ -8,6 +8,19 @@ const fs = require('fs');
 const { maybeUploadAndReturnUrl, getStorageDriver } = require('../services/storage');
 const { emitToUser } = require('../services/realtime');
 const { sendMomentPush } = require('../services/push');
+const {
+  VISIBILITY,
+  normalizeVisibility,
+  normalizeContentType,
+  normalizeVisibilityFilter,
+  contentTypeWhere,
+  momentVisibleToViewerWhere,
+  appendViewerParams,
+  assertViewerCanAccessMoment,
+  validateExceptedUserIds,
+  replaceExceptedUsers,
+  attachExceptedUserIdsForOwner,
+} = require('../services/momentVisibility');
 
 const openai = new OpenAI({
   apiKey: (process.env.OPENAI_API_KEY || process.env.DASHSCOPE_API_KEY || 'not-configured').trim(),
@@ -44,6 +57,75 @@ function parseImagesFromBody(images) {
     }
   }
   return null;
+}
+
+function parseListQuery(query) {
+  const pageNum = Math.max(1, parseInt(query.page, 10) || 1);
+  const limitNum = Math.min(50, Math.max(1, parseInt(query.limit, 10) || 20));
+  const offset = (pageNum - 1) * limitNum;
+  const contentType = normalizeContentType(query.content_type);
+  const visibilityFilter = normalizeVisibilityFilter(query.visibility);
+  return { pageNum, limitNum, offset, contentType, visibilityFilter };
+}
+
+function buildOwnerFilterClauses(alias, { contentType, visibilityFilter }) {
+  const clauses = [];
+  const params = [];
+  const typeWhere = contentTypeWhere(alias, contentType);
+  if (typeWhere !== '1=1') clauses.push(typeWhere);
+  if (visibilityFilter) {
+    clauses.push(`COALESCE(${alias}.visibility, 'friends') = ?`);
+    params.push(visibilityFilter);
+  }
+  return { clauses, params };
+}
+
+function buildViewerFilterClauses(alias, { contentType }) {
+  const clauses = [];
+  const typeWhere = contentTypeWhere(alias, contentType);
+  if (typeWhere !== '1=1') clauses.push(typeWhere);
+  return { clauses };
+}
+
+function decorateMoments(req, moments) {
+  moments.forEach((moment) => {
+    if (moment.images) {
+      try {
+        moment.images = JSON.parse(moment.images);
+      } catch (e) {
+        moment.images = [];
+      }
+    }
+    moment.avatar_url = normalizeUrl(req, moment.avatar_url);
+    moment.images = normalizeUrlArray(req, moment.images);
+    moment.video_url = normalizeUrl(req, moment.video_url);
+    moment.video_thumbnail = normalizeUrl(req, moment.video_thumbnail);
+  });
+}
+
+async function resolvePrivacyPayload(pool, ownerId, body) {
+  const visibility = normalizeVisibility(body.visibility);
+  let exceptedIds = [];
+  if (visibility === VISIBILITY.FRIENDS_EXCEPT) {
+    const raw =
+      body.excepted_user_ids ??
+      body.exceptedUserIds ??
+      body.excluded_user_ids ??
+      body.audience_user_ids ??
+      [];
+    const validated = await validateExceptedUserIds(pool, ownerId, raw);
+    if (!validated.ok) return validated;
+    exceptedIds = validated.ids;
+    if (exceptedIds.length === 0) {
+      return {
+        ok: false,
+        status: 400,
+        error: '请至少选择一位不给看的好友',
+        code: 'EMPTY_EXCEPTED_USERS',
+      };
+    }
+  }
+  return { ok: true, visibility, exceptedIds };
 }
 
 // 发布朋友圈动态
@@ -124,18 +206,39 @@ router.post('/', authenticate, uploadMultiple, async (req, res) => {
       return res.status(400).json({ error: '动态内容过长', code: 'MOMENT_TOO_LONG' });
     }
 
-    const [result] = await pool.execute(
-      `INSERT INTO moments (user_id, content, images, video_url, video_thumbnail, location)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [req.user.id, content || null, images, videoUrl, videoThumbnail, location || null]
-    );
+    const privacy = await resolvePrivacyPayload(pool, req.user.id, req.body);
+    if (!privacy.ok) {
+      return res.status(privacy.status).json({ error: privacy.error, code: privacy.code });
+    }
+    const { visibility, exceptedIds } = privacy;
+
+    const connection = await pool.getConnection();
+    let insertId;
+    try {
+      await connection.beginTransaction();
+      const [result] = await connection.execute(
+        `INSERT INTO moments (user_id, content, images, video_url, video_thumbnail, location, visibility)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [req.user.id, content || null, images, videoUrl, videoThumbnail, location || null, visibility]
+      );
+      insertId = result.insertId;
+      if (visibility === VISIBILITY.FRIENDS_EXCEPT) {
+        await replaceExceptedUsers(connection, insertId, exceptedIds);
+      }
+      await connection.commit();
+    } catch (txErr) {
+      await connection.rollback();
+      throw txErr;
+    } finally {
+      connection.release();
+    }
 
     const [moments] = await pool.execute(
       `SELECT m.*, u.nickname, u.avatar_url
        FROM moments m
        JOIN users u ON m.user_id = u.id
        WHERE m.id = ?`,
-      [result.insertId]
+      [insertId]
     );
 
     const moment = moments[0];
@@ -150,20 +253,77 @@ router.post('/', authenticate, uploadMultiple, async (req, res) => {
     moment.images = normalizeUrlArray(req, moment.images);
     moment.video_url = normalizeUrl(req, moment.video_url);
     moment.video_thumbnail = normalizeUrl(req, moment.video_thumbnail);
+    moment.excepted_user_ids = visibility === VISIBILITY.FRIENDS_EXCEPT ? exceptedIds : [];
 
-    // 通知所有「能看到该动态」的用户刷新朋友圈（好友列表 + 自己）
-    try {
-      const [rows] = await pool.execute(
-        `SELECT user_id FROM friendships WHERE friend_id = ? AND status = 'accepted'`,
-        [req.user.id]
-      );
-      const recipientIds = [req.user.id, ...rows.map(r => r.user_id)];
-      const payload = { moment_id: moment.id, user_id: req.user.id, nickname: moment.nickname };
-      for (const uid of recipientIds) {
-        emitToUser(uid, 'new_moment', payload);
+    // 通知：私密不推送；friends_except 排除名单中的好友不推送
+    if (visibility !== VISIBILITY.PRIVATE) {
+      try {
+        const [rows] = await pool.execute(
+          `SELECT f.user_id, u.apns_device_token, u.apns_env, u.apns_bundle_id
+           FROM friendships f
+           JOIN users u ON u.id = f.user_id
+           WHERE f.friend_id = ? AND f.status = 'accepted'`,
+          [req.user.id]
+        );
+        const excluded = new Set(exceptedIds.map(Number));
+        const friends = rows.filter((r) => !excluded.has(Number(r.user_id)));
+        const isVideo = !!videoUrl;
+        const previewText = (content && String(content).trim())
+          ? String(content).trim().slice(0, 40)
+          : (isVideo ? '发布了新视频' : '发布了新动态');
+        const body = `${moment.nickname || '好友'}：${previewText}`;
+
+        // 作者自身仅用于本地列表刷新，不写通知
+        emitToUser(req.user.id, 'new_moment', {
+          moment_id: moment.id, user_id: req.user.id, nickname: moment.nickname,
+        });
+
+        for (const f of friends) {
+          const friendId = f.user_id;
+          let notificationId = null;
+          try {
+            const [ins] = await pool.execute(
+              `INSERT INTO notifications (user_id, type, actor_id, moment_id, is_read)
+               VALUES (?, 'new_moment', ?, ?, FALSE)`,
+              [friendId, req.user.id, moment.id]
+            );
+            notificationId = ins.insertId;
+          } catch (insErr) {
+            console.warn('[Moments] new_moment notification insert:', insErr.message || insErr);
+          }
+          emitToUser(friendId, 'new_moment', {
+            id: notificationId,
+            moment_id: moment.id,
+            user_id: req.user.id,
+            nickname: moment.nickname,
+            is_video: isVideo,
+          });
+          emitToUser(friendId, 'new_notification', {
+            id: notificationId,
+            type: 'new_moment',
+            actor_id: req.user.id,
+            actor_nickname: moment.nickname,
+            actor_avatar: moment.avatar_url,
+            moment_id: moment.id,
+            comment_preview: previewText,
+            created_at: new Date().toISOString(),
+            is_read: false,
+          });
+          if (f.apns_device_token) {
+            await sendMomentPush(f.apns_device_token, {
+              title: '朋友圈',
+              body,
+              type: 'new_moment',
+              momentId: moment.id,
+              actorId: req.user.id,
+              apnsEnv: f.apns_env,
+              bundleId: f.apns_bundle_id,
+            }).catch((e) => console.warn('[Moments] new_moment push:', e.message || e));
+          }
+        }
+      } catch (e) {
+        console.error('[Moments] emit new_moment:', e.message || e);
       }
-    } catch (e) {
-      console.error('[Moments] emit new_moment:', e.message || e);
     }
 
     res.status(201).json({ moment });
@@ -173,30 +333,14 @@ router.post('/', authenticate, uploadMultiple, async (req, res) => {
   }
 });
 
-// 获取朋友圈动态（好友的动态）
+// 获取朋友圈动态（好友 + 自己的动态 + 公开动态，按可见性过滤）
 router.get('/', authenticate, async (req, res) => {
   try {
-    const { page = 1, limit = 20 } = req.query;
-    const pageNum = Math.max(1, parseInt(page, 10) || 1);
-    const limitNum = Math.min(50, Math.max(1, parseInt(limit, 10) || 20));
-    const offset = (pageNum - 1) * limitNum;
-
-    // 获取好友列表（包括已删除但允许AI评论的好友）
-    const [friendships] = await pool.execute(
-      `SELECT friend_id, ai_comment_enabled
-       FROM friendships
-       WHERE user_id = ? AND (status = 'accepted' OR (status = 'deleted' AND ai_comment_enabled = TRUE))`,
-      [req.user.id]
-    );
-
-    const friendIds = friendships.map(f => f.friend_id);
-    friendIds.push(req.user.id); // 包括自己的动态
-
-    if (friendIds.length === 0) {
-      return res.json({ moments: [], pagination: { page: 1, limit, total: 0, totalPages: 0 } });
-    }
-
-    const placeholders = friendIds.map(() => '?').join(',');
+    const { pageNum, limitNum, offset, contentType } = parseListQuery(req.query);
+    const viewerId = req.user.id;
+    const visWhere = momentVisibleToViewerWhere('m');
+    const { clauses } = buildViewerFilterClauses('m', { contentType });
+    const extraWhere = clauses.length ? ` AND ${clauses.join(' AND ')}` : '';
 
     const [moments] = await pool.execute(
       `SELECT m.*, u.nickname, u.avatar_url,
@@ -205,31 +349,18 @@ router.get('/', authenticate, async (req, res) => {
        (SELECT COUNT(*) FROM moment_likes WHERE moment_id = m.id AND user_id = ?) > 0 as is_liked
        FROM moments m
        JOIN users u ON m.user_id = u.id
-       WHERE m.user_id IN (${placeholders})
+       WHERE ${visWhere}${extraWhere}
        ORDER BY m.created_at DESC
        LIMIT ${limitNum} OFFSET ${offset}`,
-      [req.user.id, ...friendIds]
+      appendViewerParams([viewerId], viewerId)
     );
 
-    // 解析images JSON
-    moments.forEach(moment => {
-      if (moment.images) {
-        try {
-          moment.images = JSON.parse(moment.images);
-        } catch (e) {
-          moment.images = [];
-        }
-      }
-      moment.avatar_url = normalizeUrl(req, moment.avatar_url);
-      moment.images = normalizeUrlArray(req, moment.images);
-      moment.video_url = normalizeUrl(req, moment.video_url);
-      moment.video_thumbnail = normalizeUrl(req, moment.video_thumbnail);
-    });
+    decorateMoments(req, moments);
+    await attachExceptedUserIdsForOwner(pool, moments, viewerId);
 
-    // 获取总数
     const [countResult] = await pool.execute(
-      `SELECT COUNT(*) as total FROM moments WHERE user_id IN (${placeholders})`,
-      friendIds
+      `SELECT COUNT(*) as total FROM moments m WHERE ${visWhere}${extraWhere}`,
+      appendViewerParams([], viewerId)
     );
 
     res.json({
@@ -247,30 +378,17 @@ router.get('/', authenticate, async (req, res) => {
   }
 });
 
-// 获取指定用户的朋友圈动态（用于“TA的朋友圈”/“我的发布”）
+// 获取指定用户的朋友圈动态（按可见性过滤）
 router.get('/user/:userId', authenticate, async (req, res) => {
   try {
     const userId = parseInt(req.params.userId, 10);
     if (!userId) return res.status(400).json({ error: '无效的用户ID' });
 
-    // 权限：本人或双方为好友（accepted）
-    if (userId !== req.user.id) {
-      const [rels] = await pool.execute(
-        `SELECT id FROM friendships
-         WHERE ((user_id = ? AND friend_id = ?) OR (user_id = ? AND friend_id = ?))
-           AND status = 'accepted'
-         LIMIT 1`,
-        [req.user.id, userId, userId, req.user.id]
-      );
-      if (rels.length === 0) {
-        return res.status(403).json({ error: '无权限查看该用户朋友圈' });
-      }
-    }
-
-    const { page = 1, limit = 20 } = req.query;
-    const pageNum = Math.max(1, parseInt(page, 10) || 1);
-    const limitNum = Math.min(50, Math.max(1, parseInt(limit, 10) || 20));
-    const offset = (pageNum - 1) * limitNum;
+    const { pageNum, limitNum, offset, contentType } = parseListQuery(req.query);
+    const viewerId = req.user.id;
+    const visWhere = momentVisibleToViewerWhere('m');
+    const { clauses } = buildViewerFilterClauses('m', { contentType });
+    const extraWhere = clauses.length ? ` AND ${clauses.join(' AND ')}` : '';
 
     const [moments] = await pool.execute(
       `SELECT m.*, u.nickname, u.avatar_url,
@@ -279,25 +397,18 @@ router.get('/user/:userId', authenticate, async (req, res) => {
        (SELECT COUNT(*) FROM moment_likes WHERE moment_id = m.id AND user_id = ?) > 0 as is_liked
        FROM moments m
        JOIN users u ON m.user_id = u.id
-       WHERE m.user_id = ?
+       WHERE m.user_id = ? AND ${visWhere}${extraWhere}
        ORDER BY m.created_at DESC
        LIMIT ${limitNum} OFFSET ${offset}`,
-      [req.user.id, userId]
+      appendViewerParams([viewerId, userId], viewerId)
     );
 
-    moments.forEach(moment => {
-      if (moment.images) {
-        try { moment.images = JSON.parse(moment.images); } catch { moment.images = []; }
-      }
-      moment.avatar_url = normalizeUrl(req, moment.avatar_url);
-      moment.images = normalizeUrlArray(req, moment.images);
-      moment.video_url = normalizeUrl(req, moment.video_url);
-      moment.video_thumbnail = normalizeUrl(req, moment.video_thumbnail);
-    });
+    decorateMoments(req, moments);
+    await attachExceptedUserIdsForOwner(pool, moments, viewerId);
 
     const [countResult] = await pool.execute(
-      `SELECT COUNT(*) as total FROM moments WHERE user_id = ?`,
-      [userId]
+      `SELECT COUNT(*) as total FROM moments m WHERE m.user_id = ? AND ${visWhere}${extraWhere}`,
+      appendViewerParams([userId], viewerId)
     );
 
     res.json({
@@ -315,13 +426,12 @@ router.get('/user/:userId', authenticate, async (req, res) => {
   }
 });
 
-// 我的发布
+// 我的发布（支持 privacy + content_type 双筛选）
 router.get('/mine', authenticate, async (req, res) => {
   try {
-    const { page = 1, limit = 20 } = req.query;
-    const pageNum = Math.max(1, parseInt(page, 10) || 1);
-    const limitNum = Math.min(50, Math.max(1, parseInt(limit, 10) || 20));
-    const offset = (pageNum - 1) * limitNum;
+    const { pageNum, limitNum, offset, contentType, visibilityFilter } = parseListQuery(req.query);
+    const { clauses, params: filterParams } = buildOwnerFilterClauses('m', { contentType, visibilityFilter });
+    const extraWhere = clauses.length ? ` AND ${clauses.join(' AND ')}` : '';
 
     const [moments] = await pool.execute(
       `SELECT m.*, u.nickname, u.avatar_url,
@@ -330,25 +440,18 @@ router.get('/mine', authenticate, async (req, res) => {
        (SELECT COUNT(*) FROM moment_likes WHERE moment_id = m.id AND user_id = ?) > 0 as is_liked
        FROM moments m
        JOIN users u ON m.user_id = u.id
-       WHERE m.user_id = ?
+       WHERE m.user_id = ?${extraWhere}
        ORDER BY m.created_at DESC
        LIMIT ${limitNum} OFFSET ${offset}`,
-      [req.user.id, req.user.id]
+      [req.user.id, req.user.id, ...filterParams]
     );
 
-    moments.forEach(moment => {
-      if (moment.images) {
-        try { moment.images = JSON.parse(moment.images); } catch { moment.images = []; }
-      }
-      moment.avatar_url = normalizeUrl(req, moment.avatar_url);
-      moment.images = normalizeUrlArray(req, moment.images);
-      moment.video_url = normalizeUrl(req, moment.video_url);
-      moment.video_thumbnail = normalizeUrl(req, moment.video_thumbnail);
-    });
+    decorateMoments(req, moments);
+    await attachExceptedUserIdsForOwner(pool, moments, req.user.id);
 
     const [countResult] = await pool.execute(
-      `SELECT COUNT(*) as total FROM moments WHERE user_id = ?`,
-      [req.user.id]
+      `SELECT COUNT(*) as total FROM moments m WHERE m.user_id = ?${extraWhere}`,
+      [req.user.id, ...filterParams]
     );
 
     res.json({
@@ -366,13 +469,14 @@ router.get('/mine', authenticate, async (req, res) => {
   }
 });
 
-// 我点赞过的朋友圈
+// 我点赞过的朋友圈（仅返回当前仍可见的动态）
 router.get('/my-likes', authenticate, async (req, res) => {
   try {
-    const { page = 1, limit = 20 } = req.query;
-    const pageNum = Math.max(1, parseInt(page, 10) || 1);
-    const limitNum = Math.min(50, Math.max(1, parseInt(limit, 10) || 20));
-    const offset = (pageNum - 1) * limitNum;
+    const { pageNum, limitNum, offset, contentType } = parseListQuery(req.query);
+    const viewerId = req.user.id;
+    const visWhere = momentVisibleToViewerWhere('m');
+    const { clauses } = buildViewerFilterClauses('m', { contentType });
+    const extraWhere = clauses.length ? ` AND ${clauses.join(' AND ')}` : '';
 
     const [moments] = await pool.execute(
       `SELECT m.*, u.nickname, u.avatar_url,
@@ -382,25 +486,21 @@ router.get('/my-likes', authenticate, async (req, res) => {
        FROM moment_likes l
        JOIN moments m ON l.moment_id = m.id
        JOIN users u ON m.user_id = u.id
-       WHERE l.user_id = ?
+       WHERE l.user_id = ? AND ${visWhere}${extraWhere}
        ORDER BY l.created_at DESC
        LIMIT ${limitNum} OFFSET ${offset}`,
-      [req.user.id]
+      appendViewerParams([viewerId], viewerId)
     );
 
-    moments.forEach(moment => {
-      if (moment.images) {
-        try { moment.images = JSON.parse(moment.images); } catch { moment.images = []; }
-      }
-      moment.avatar_url = normalizeUrl(req, moment.avatar_url);
-      moment.images = normalizeUrlArray(req, moment.images);
-      moment.video_url = normalizeUrl(req, moment.video_url);
-      moment.video_thumbnail = normalizeUrl(req, moment.video_thumbnail);
-    });
+    decorateMoments(req, moments);
+    await attachExceptedUserIdsForOwner(pool, moments, viewerId);
 
     const [countResult] = await pool.execute(
-      `SELECT COUNT(*) as total FROM moment_likes WHERE user_id = ?`,
-      [req.user.id]
+      `SELECT COUNT(*) as total
+       FROM moment_likes l
+       JOIN moments m ON l.moment_id = m.id
+       WHERE l.user_id = ? AND ${visWhere}${extraWhere}`,
+      appendViewerParams([viewerId], viewerId)
     );
 
     res.json({
@@ -418,13 +518,14 @@ router.get('/my-likes', authenticate, async (req, res) => {
   }
 });
 
-// 我评论过的朋友圈（返回 moment 列表，附带 my_comment / my_comment_at 供前端展示）
+// 我评论过的朋友圈（返回 moment 列表，仅当前仍可见）
 router.get('/my-comments', authenticate, async (req, res) => {
   try {
-    const { page = 1, limit = 20 } = req.query;
-    const pageNum = Math.max(1, parseInt(page, 10) || 1);
-    const limitNum = Math.min(50, Math.max(1, parseInt(limit, 10) || 20));
-    const offset = (pageNum - 1) * limitNum;
+    const { pageNum, limitNum, offset, contentType } = parseListQuery(req.query);
+    const viewerId = req.user.id;
+    const visWhere = momentVisibleToViewerWhere('m');
+    const { clauses } = buildViewerFilterClauses('m', { contentType });
+    const extraWhere = clauses.length ? ` AND ${clauses.join(' AND ')}` : '';
 
     const [rows] = await pool.execute(
       `SELECT 
@@ -437,25 +538,21 @@ router.get('/my-comments', authenticate, async (req, res) => {
        FROM moment_comments c
        JOIN moments m ON c.moment_id = m.id
        JOIN users u ON m.user_id = u.id
-       WHERE c.user_id = ?
+       WHERE c.user_id = ? AND ${visWhere}${extraWhere}
        ORDER BY c.created_at DESC
        LIMIT ${limitNum} OFFSET ${offset}`,
-      [req.user.id, req.user.id]
+      appendViewerParams([viewerId, viewerId], viewerId)
     );
 
-    rows.forEach(moment => {
-      if (moment.images) {
-        try { moment.images = JSON.parse(moment.images); } catch { moment.images = []; }
-      }
-      moment.avatar_url = normalizeUrl(req, moment.avatar_url);
-      moment.images = normalizeUrlArray(req, moment.images);
-      moment.video_url = normalizeUrl(req, moment.video_url);
-      moment.video_thumbnail = normalizeUrl(req, moment.video_thumbnail);
-    });
+    decorateMoments(req, rows);
+    await attachExceptedUserIdsForOwner(pool, rows, viewerId);
 
     const [countResult] = await pool.execute(
-      `SELECT COUNT(*) as total FROM moment_comments WHERE user_id = ?`,
-      [req.user.id]
+      `SELECT COUNT(*) as total
+       FROM moment_comments c
+       JOIN moments m ON c.moment_id = m.id
+       WHERE c.user_id = ? AND ${visWhere}${extraWhere}`,
+      appendViewerParams([viewerId], viewerId)
     );
 
     res.json({
@@ -478,27 +575,11 @@ router.post('/:momentId/like', authenticate, async (req, res) => {
   try {
     const { momentId } = req.params;
 
-    // 找到动态作者，用于通知
-    const [momentRows] = await pool.execute(
-      'SELECT id, user_id FROM moments WHERE id = ?',
-      [momentId]
-    );
-    if (momentRows.length === 0) {
-      return res.status(404).json({ error: '动态不存在', code: 'MOMENT_NOT_FOUND' });
+    const access = await assertViewerCanAccessMoment(pool, req.user.id, momentId);
+    if (!access.ok) {
+      return res.status(access.status).json({ error: access.error, code: access.code });
     }
-    const momentOwnerId = momentRows[0].user_id;
-
-    // 权限：仅本人或好友（含已删除但开启AI续聊）可点赞
-    if (parseInt(momentOwnerId, 10) !== req.user.id) {
-      const [vis] = await pool.execute(
-        `SELECT 1 FROM friendships WHERE user_id = ? AND friend_id = ?
-         AND (status = 'accepted' OR (status = 'deleted' AND ai_comment_enabled = TRUE)) LIMIT 1`,
-        [req.user.id, momentOwnerId]
-      );
-      if (vis.length === 0) {
-        return res.status(403).json({ error: '无权操作该动态', code: 'NO_PERMISSION' });
-      }
-    }
+    const momentOwnerId = access.moment.user_id;
 
     // 检查是否已点赞
     const [existing] = await pool.execute(
@@ -528,7 +609,10 @@ router.post('/:momentId/like', authenticate, async (req, res) => {
           [momentOwnerId, req.user.id, momentId]
         );
         const [actor] = await pool.execute('SELECT nickname, avatar_url FROM users WHERE id = ?', [req.user.id]);
-        const [ownerRows] = await pool.execute('SELECT apns_device_token FROM users WHERE id = ?', [momentOwnerId]).catch(() => [[]]);
+        const [ownerRows] = await pool.execute(
+          'SELECT apns_device_token, apns_env, apns_bundle_id FROM users WHERE id = ?',
+          [momentOwnerId]
+        ).catch(() => [[]]);
         emitToUser(momentOwnerId, 'new_notification', {
           id: ins.insertId,
           type: 'moment_like',
@@ -549,6 +633,8 @@ router.post('/:momentId/like', authenticate, async (req, res) => {
             type: 'moment_like',
             momentId: parseInt(momentId, 10),
             actorId: req.user.id,
+            apnsEnv: ownerRows?.[0]?.apns_env,
+            bundleId: ownerRows?.[0]?.apns_bundle_id,
           });
         }
       }
@@ -565,14 +651,9 @@ router.get('/:momentId/likes', authenticate, async (req, res) => {
   try {
     const { momentId } = req.params;
     
-    // 验证动态是否存在
-    const [momentCheck] = await pool.execute(
-      'SELECT id FROM moments WHERE id = ?',
-      [momentId]
-    );
-    
-    if (momentCheck.length === 0) {
-      return res.status(404).json({ error: '动态不存在' });
+    const access = await assertViewerCanAccessMoment(pool, req.user.id, momentId);
+    if (!access.ok) {
+      return res.status(access.status).json({ error: access.error, code: access.code });
     }
     
     // 获取点赞列表
@@ -613,20 +694,9 @@ router.post('/:momentId/comments', authenticate, async (req, res) => {
       return res.status(400).json({ error: '评论内容过长', code: 'COMMENT_TOO_LONG' });
     }
 
-    // 权限：动态须存在，且仅本人或好友（含已删除但开启AI续聊）可评论
-    const [ownerRows] = await pool.execute('SELECT user_id FROM moments WHERE id = ?', [momentId]);
-    if (ownerRows.length === 0) {
-      return res.status(404).json({ error: '动态不存在', code: 'MOMENT_NOT_FOUND' });
-    }
-    if (parseInt(ownerRows[0].user_id, 10) !== req.user.id) {
-      const [vis] = await pool.execute(
-        `SELECT 1 FROM friendships WHERE user_id = ? AND friend_id = ?
-         AND (status = 'accepted' OR (status = 'deleted' AND ai_comment_enabled = TRUE)) LIMIT 1`,
-        [req.user.id, ownerRows[0].user_id]
-      );
-      if (vis.length === 0) {
-        return res.status(403).json({ error: '无权评论该动态', code: 'NO_PERMISSION' });
-      }
+    const access = await assertViewerCanAccessMoment(pool, req.user.id, momentId);
+    if (!access.ok) {
+      return res.status(access.status).json({ error: access.error, code: access.code });
     }
 
     const [result] = await pool.execute(
@@ -646,42 +716,77 @@ router.post('/:momentId/comments', authenticate, async (req, res) => {
     const comment = comments[0];
     comment.avatar_url = normalizeUrl(req, comment.avatar_url);
 
-    // 通知动态作者（不给自己发）
-    const [momentRows] = await pool.execute('SELECT user_id FROM moments WHERE id = ?', [momentId]);
-    const momentOwnerId = momentRows[0]?.user_id;
-    if (momentOwnerId && momentOwnerId !== req.user.id) {
+    const [actor] = await pool.execute('SELECT nickname, avatar_url FROM users WHERE id = ?', [req.user.id]);
+    const actorNickname = actor[0]?.nickname || null;
+    const actorAvatar = normalizeUrl(req, actor[0]?.avatar_url || null);
+
+    // 被通知集合去重（避免作者与被回复者重复、且不给自己发）
+    const notified = new Set([req.user.id]);
+
+    async function pushMomentNotification(recipientId, type, bodyText) {
+      if (!recipientId || notified.has(Number(recipientId))) return;
+      notified.add(Number(recipientId));
       const [ins] = await pool.execute(
         `INSERT INTO notifications (user_id, type, actor_id, moment_id, comment_id, is_read)
-         VALUES (?, 'moment_comment', ?, ?, ?, FALSE)`,
-        [momentOwnerId, req.user.id, momentId, comment.id]
+         VALUES (?, ?, ?, ?, ?, FALSE)`,
+        [recipientId, type, req.user.id, momentId, comment.id]
       );
-      const [actor] = await pool.execute('SELECT nickname, avatar_url FROM users WHERE id = ?', [req.user.id]);
-      const [ownerRows] = await pool.execute('SELECT apns_device_token FROM users WHERE id = ?', [momentOwnerId]).catch(() => [[]]);
-      emitToUser(momentOwnerId, 'new_notification', {
+      emitToUser(recipientId, 'new_notification', {
         id: ins.insertId,
-        type: 'moment_comment',
+        type,
         actor_id: req.user.id,
-        actor_nickname: actor[0]?.nickname || null,
-        actor_avatar: normalizeUrl(req, actor[0]?.avatar_url || null),
+        actor_nickname: actorNickname,
+        actor_avatar: actorAvatar,
         moment_id: parseInt(momentId, 10),
         comment_id: comment.id,
         comment_preview: content.slice(0, 80),
         created_at: new Date().toISOString(),
         is_read: false
       });
-
-      // 可选：APNs 推送
-      const deviceToken = ownerRows?.[0]?.apns_device_token;
+      const [rows] = await pool.execute(
+        'SELECT apns_device_token, apns_env, apns_bundle_id FROM users WHERE id = ?',
+        [recipientId]
+      ).catch(() => [[]]);
+      const deviceToken = rows?.[0]?.apns_device_token;
       if (deviceToken) {
         await sendMomentPush(deviceToken, {
           title: '朋友圈',
-          body: `${actor[0]?.nickname || '有人'} 评论了你的朋友圈`,
-          type: 'moment_comment',
+          body: bodyText,
+          type,
           momentId: parseInt(momentId, 10),
           commentId: comment.id,
           actorId: req.user.id,
+          apnsEnv: rows?.[0]?.apns_env,
+          bundleId: rows?.[0]?.apns_bundle_id,
         });
       }
+    }
+
+    // 1) 通知被回复的评论作者
+    if (reply_to_comment_id) {
+      const [replyRows] = await pool.execute(
+        'SELECT user_id FROM moment_comments WHERE id = ? AND moment_id = ?',
+        [reply_to_comment_id, momentId]
+      );
+      const repliedUserId = replyRows[0]?.user_id;
+      if (repliedUserId) {
+        await pushMomentNotification(
+          repliedUserId,
+          'moment_comment_reply',
+          `${actorNickname || '有人'} 回复了你的评论`
+        );
+      }
+    }
+
+    // 2) 通知动态作者
+    const [momentRows] = await pool.execute('SELECT user_id FROM moments WHERE id = ?', [momentId]);
+    const momentOwnerId = momentRows[0]?.user_id;
+    if (momentOwnerId) {
+      await pushMomentNotification(
+        momentOwnerId,
+        'moment_comment',
+        `${actorNickname || '有人'} 评论了你的朋友圈`
+      );
     }
 
     res.status(201).json({ comment });
@@ -695,6 +800,11 @@ router.post('/:momentId/comments', authenticate, async (req, res) => {
 router.get('/:momentId/comments', authenticate, async (req, res) => {
   try {
     const { momentId } = req.params;
+
+    const access = await assertViewerCanAccessMoment(pool, req.user.id, momentId);
+    if (!access.ok) {
+      return res.status(access.status).json({ error: access.error, code: access.code });
+    }
 
     const [comments] = await pool.execute(
       `SELECT c.*, u.nickname, u.avatar_url, c.is_ai, c.ai_friend_id,
@@ -863,7 +973,7 @@ ${moment.content || '分享了一张图片'}
           is_read: false,
         });
         const [ownerRows] = await pool.execute(
-          'SELECT apns_device_token FROM users WHERE id = ?',
+          'SELECT apns_device_token, apns_env, apns_bundle_id FROM users WHERE id = ?',
           [momentOwnerId]
         );
         const deviceToken = ownerRows[0]?.apns_device_token;
@@ -875,6 +985,8 @@ ${moment.content || '分享了一张图片'}
             momentId: parseInt(momentId, 10),
             commentId: out?.id || result.insertId,
             actorId: friend_id,
+            apnsEnv: ownerRows[0]?.apns_env,
+            bundleId: ownerRows[0]?.apns_bundle_id,
           });
         }
       } catch (notifyErr) {
@@ -886,6 +998,68 @@ ${moment.content || '分享了一张图片'}
   } catch (error) {
     console.error('AI生成评论错误:', error);
     res.status(500).json({ error: 'AI生成评论失败' });
+  }
+});
+
+// 仅作者：修改动态隐私（含排除名单）
+router.patch('/:momentId/privacy', authenticate, async (req, res) => {
+  try {
+    const momentId = parseInt(req.params.momentId, 10);
+    if (!momentId) {
+      return res.status(400).json({ error: '无效的动态ID', code: 'INVALID_MOMENT_ID' });
+    }
+
+    const [owned] = await pool.execute(
+      'SELECT id, user_id, visibility FROM moments WHERE id = ? AND user_id = ?',
+      [momentId, req.user.id]
+    );
+    if (owned.length === 0) {
+      return res.status(404).json({ error: '动态不存在', code: 'MOMENT_NOT_FOUND' });
+    }
+
+    const privacy = await resolvePrivacyPayload(pool, req.user.id, req.body);
+    if (!privacy.ok) {
+      return res.status(privacy.status).json({ error: privacy.error, code: privacy.code });
+    }
+    const { visibility, exceptedIds } = privacy;
+
+    const connection = await pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      await connection.execute(
+        'UPDATE moments SET visibility = ? WHERE id = ? AND user_id = ?',
+        [visibility, momentId, req.user.id]
+      );
+      if (visibility === VISIBILITY.FRIENDS_EXCEPT) {
+        await replaceExceptedUsers(connection, momentId, exceptedIds);
+      } else {
+        await replaceExceptedUsers(connection, momentId, []);
+      }
+      await connection.commit();
+    } catch (txErr) {
+      await connection.rollback();
+      throw txErr;
+    } finally {
+      connection.release();
+    }
+
+    const [moments] = await pool.execute(
+      `SELECT m.*, u.nickname, u.avatar_url,
+       (SELECT COUNT(*) FROM moment_likes WHERE moment_id = m.id) as like_count,
+       (SELECT COUNT(*) FROM moment_comments WHERE moment_id = m.id) as comment_count,
+       (SELECT COUNT(*) FROM moment_likes WHERE moment_id = m.id AND user_id = ?) > 0 as is_liked
+       FROM moments m
+       JOIN users u ON m.user_id = u.id
+       WHERE m.id = ?`,
+      [req.user.id, momentId]
+    );
+    decorateMoments(req, moments);
+    await attachExceptedUserIdsForOwner(pool, moments, req.user.id);
+
+    res.json({ moment: moments[0] });
+  } catch (error) {
+    console.error('更新动态隐私错误:', error);
+    res.status(500).json({ error: '更新动态隐私失败' });
   }
 });
 

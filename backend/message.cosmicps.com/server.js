@@ -40,7 +40,12 @@ const momentRoutes = require('./routes/moments');
 const friendshipRoutes = require('./routes/friendship');
 const notificationRoutes = require('./routes/notifications');
 const iapRoutes = require('./routes/iap');
+const paymentRoutes = require('./routes/payment');
 const adminRoutes = require('./routes/admin');
+const stickerRoutes = require('./routes/stickers');
+const callRoutes = require('./routes/calls');
+const liveRoutes = require('./routes/live');
+const reportRoutes = require('./routes/reports');
 
 app.use('/api/auth', authRoutes);
 app.use('/api/chat', chatRoutes);
@@ -51,7 +56,12 @@ app.use('/api/moments', momentRoutes);
 app.use('/api/friendship', friendshipRoutes);
 app.use('/api/notifications', notificationRoutes);
 app.use('/api/iap', iapRoutes);
+app.use('/api/payment', paymentRoutes);
 app.use('/api/admin', adminRoutes);
+app.use('/api/stickers', stickerRoutes);
+app.use('/api/calls', callRoutes);
+app.use('/api/live', liveRoutes);
+app.use('/api/reports', reportRoutes);
 
 // 管理后台：禁止缓存，确保每次拿到最新页面
 const adminIndex = path.join(__dirname, 'public/admin', 'index.html');
@@ -73,11 +83,19 @@ app.get('/privacy.html', (req, res) => res.sendFile(privacyPath));
 const siteIndexHtml = path.join(__dirname, 'index.html');
 app.get('/', (req, res) => res.sendFile(siteIndexHtml));
 
-// Socket.io连接处理
-const socketHandler = require('./socket/socketHandler');
+// Socket.io 连接处理（iOS / Android / 鸿蒙客户端共用）
+// 鸿蒙可用 Socket.IO：HTTP long-polling + WebSocket 升级；路径见 SOCKET_IO_PATH。
+// 说明：docs/HARMONY_REALTIME.md ；预留标准 WS：services/harmonyWsGateway.js（默认不启用）
+const { socketHandler } = require('./socket/socketHandler');
 socketHandler(io);
 // 让路由层可以 emit 到用户房间
 require('./services/realtime').setIO(io);
+// 鸿蒙标准 WebSocket 预留（默认不启用原生 WS，仍走 Socket.IO）
+const { attachHarmonyWsGateway } = require('./services/harmonyWsGateway');
+attachHarmonyWsGateway(server, { path: '/ws/harmony' });
+// AI 主动问候
+const { startAiProactiveWorker } = require('./services/aiProactiveWorker');
+startAiProactiveWorker();
 
 // SSH配置模块（仅开发环境需要，生产环境可无此文件）
 let sshConfig = null;

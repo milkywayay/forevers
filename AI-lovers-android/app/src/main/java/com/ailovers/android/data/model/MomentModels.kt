@@ -34,8 +34,11 @@ data class Moment(
     val avatar_url: String?,
     val like_count: Int?,
     val comment_count: Int?,
-    val is_liked: Boolean?
-)
+    val is_liked: Int? = null
+) {
+    val liked: Boolean
+        get() = is_liked == 1
+}
 
 /**
  * 创建朋友圈请求模型

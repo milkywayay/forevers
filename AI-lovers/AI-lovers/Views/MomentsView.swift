@@ -1,9 +1,11 @@
 import SwiftUI
 import PhotosUI
+import UniformTypeIdentifiers
 
 struct MomentsView: View {
     @EnvironmentObject var authViewModel: AuthViewModel
     @EnvironmentObject var languageSettings: AppLanguageSettings
+    @EnvironmentObject var friendsViewModel: FriendsViewModel
     @StateObject private var viewModel = MomentsViewModel()
     @State private var showPostSheet = false
     @State private var isRefreshing = false
@@ -114,6 +116,7 @@ struct MomentsView: View {
             }
             .sheet(isPresented: $showPostSheet) {
                 PostMomentView(viewModel: viewModel)
+                    .environmentObject(friendsViewModel)
             }
             .onAppear {
                 if viewModel.moments.isEmpty {
@@ -195,6 +198,7 @@ struct MomentCard: View {
     @State private var showComments = false
     @State private var showLikes = false
     @State private var showDeleteConfirm = false
+    @State private var showReportSheet = false
     @State private var showImageViewer = false
     @State private var selectedImageIndex = 0
     @State private var showUserProfile = false
@@ -398,7 +402,11 @@ struct MomentCard: View {
                     // 分享功能
                     let content = moment.content ?? L10n.raw("分享了一条动态", "Shared a moment", lang: languageSettings.current)
                     let activityVC = UIActivityViewController(activityItems: [content], applicationActivities: nil)
-                    UIApplication.shared.windows.first?.rootViewController?.present(activityVC, animated: true, completion: nil)
+                    if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
+                       let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController
+                        ?? scene.windows.first?.rootViewController {
+                        root.present(activityVC, animated: true, completion: nil)
+                    }
                 }) {
                     HStack(spacing: 4) {
                         Image(systemName: "square.and.arrow.up")
@@ -424,7 +432,17 @@ struct MomentCard: View {
                 } label: {
                     Label(L10n.raw("删除动态", "Delete moment", lang: languageSettings.current), systemImage: "trash")
                 }
+            } else {
+                Button {
+                    showReportSheet = true
+                } label: {
+                    Label(L10n.raw("举报", "Report", lang: languageSettings.current), systemImage: "exclamationmark.bubble")
+                }
             }
+        }
+        .sheet(isPresented: $showReportSheet) {
+            ReportSheet(targetType: "moment", targetId: moment.id)
+                .environmentObject(languageSettings)
         }
         .alert(L10n.raw("删除这条动态？", "Delete this moment?", lang: languageSettings.current), isPresented: $showDeleteConfirm) {
             Button(L10n.raw("删除", "Delete", lang: languageSettings.current), role: .destructive) {
@@ -452,7 +470,9 @@ struct MomentCard: View {
             }
         }
         .sheet(isPresented: $showUserProfile) {
-            UserProfileView(userId: moment.user_id)
+            OtherUserProfileSheet(userId: moment.user_id)
+                .environmentObject(authViewModel)
+                .environmentObject(languageSettings)
         }
     }
 }
@@ -582,9 +602,11 @@ struct PostMomentView: View {
     @ObservedObject var viewModel: MomentsViewModel
     @Environment(\.dismiss) var dismiss
     @EnvironmentObject var languageSettings: AppLanguageSettings
+    @EnvironmentObject var friendsViewModel: FriendsViewModel
     @StateObject private var locationManager = LocationManager()
     @State private var content = ""
     @State private var selectedImages: [UIImage] = []
+    @State private var selectedGifData: [Data] = []
     @State private var showImagePicker = false
     @State private var selectedVideo: URL? = nil
     @State private var showVideoPicker = false
@@ -592,6 +614,29 @@ struct PostMomentView: View {
     @State private var showCameraVideo = false
     @State private var location = ""
     @State private var useAutoLocation = true
+    @State private var visibility: MomentVisibility = .friends
+    @State private var exceptedUserIds: Set<Int> = []
+    @State private var showPrivacyPicker = false
+    @State private var showPostError = false
+
+    private var canPost: Bool {
+        let hasText = !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasMedia = !selectedImages.isEmpty || !selectedGifData.isEmpty || selectedVideo != nil
+        if visibility == .friendsExcept && exceptedUserIds.isEmpty { return false }
+        return hasText || hasMedia
+    }
+
+    private var postDisabledHint: String? {
+        if visibility == .friendsExcept && exceptedUserIds.isEmpty {
+            return L10n.raw("「不给谁看」需至少选一位好友", "Pick at least one friend to hide from", lang: languageSettings.current)
+        }
+        let hasText = !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasMedia = !selectedImages.isEmpty || !selectedGifData.isEmpty || selectedVideo != nil
+        if !hasText && !hasMedia {
+            return L10n.raw("请添加文字或图片/视频", "Add text or media first", lang: languageSettings.current)
+        }
+        return nil
+    }
     
     var body: some View {
         NavigationView {
@@ -600,11 +645,37 @@ struct PostMomentView: View {
                     TextEditor(text: $content)
                         .frame(height: 100)
                 }
+
+                Section(L10n.raw("可见范围", "Visibility", lang: languageSettings.current)) {
+                    Button {
+                        showPrivacyPicker = true
+                    } label: {
+                        HStack {
+                            Image(systemName: visibility.systemImage)
+                                .foregroundColor(AppTheme.accentGreen)
+                            Text(visibility.label(lang: languageSettings.current))
+                                .foregroundColor(.primary)
+                            Spacer()
+                            if visibility == .friendsExcept && !exceptedUserIds.isEmpty {
+                                Text(L10n.raw(
+                                    "排除 \(exceptedUserIds.count) 人",
+                                    "Hidden from \(exceptedUserIds.count)",
+                                    lang: languageSettings.current
+                                ))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            }
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
                 
                 Section(L10n.raw("媒体", "Media", lang: languageSettings.current)) {
                     if !selectedImages.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack {
+                            HStack(spacing: 10) {
                                 ForEach(selectedImages.indices, id: \.self) { index in
                                     Image(uiImage: selectedImages[index])
                                         .resizable()
@@ -612,6 +683,34 @@ struct PostMomentView: View {
                                         .frame(width: 100, height: 100)
                                         .clipped()
                                         .cornerRadius(8)
+                                }
+                            }
+                        }
+                    }
+
+                    if !selectedGifData.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 10) {
+                                ForEach(selectedGifData.indices, id: \.self) { index in
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .fill(Color.gray.opacity(0.2))
+                                            .frame(width: 100, height: 100)
+                                        VStack(spacing: 4) {
+                                            Image(systemName: "photo.on.rectangle.angled")
+                                            Text("GIF")
+                                                .font(.caption.bold())
+                                        }
+                                        .foregroundColor(.secondary)
+                                    }
+                                    .overlay(alignment: .topTrailing) {
+                                        Button {
+                                            selectedGifData.remove(at: index)
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .foregroundColor(.gray)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -630,31 +729,43 @@ struct PostMomentView: View {
                         }
                     }
 
-                    HStack(spacing: 12) {
-                        Button(L10n.raw("选择图片", "Photos", lang: languageSettings.current)) {
-                            selectedVideo = nil
+                    LazyVGrid(
+                        columns: [
+                            GridItem(.flexible(), spacing: 12),
+                            GridItem(.flexible(), spacing: 12)
+                        ],
+                        spacing: 12
+                    ) {
+                        mediaOptionButton(
+                            title: L10n.raw("选择图片", "Photos", lang: languageSettings.current),
+                            systemImage: "photo.on.rectangle"
+                        ) {
                             showImagePicker = true
                         }
-                        .buttonStyle(.plain)
-
-                        Button(L10n.raw("选择视频", "Video", lang: languageSettings.current)) {
-                            selectedImages = []
+                        mediaOptionButton(
+                            title: L10n.raw("选择视频", "Video", lang: languageSettings.current),
+                            systemImage: "film"
+                        ) {
                             showVideoPicker = true
                         }
-                        .buttonStyle(.plain)
-
-                        Button(L10n.raw("拍照", "Camera", lang: languageSettings.current)) {
-                            selectedVideo = nil
+                        mediaOptionButton(
+                            title: L10n.raw("拍照", "Camera", lang: languageSettings.current),
+                            systemImage: "camera.fill"
+                        ) {
                             showCameraPhoto = true
                         }
-                        .buttonStyle(.plain)
-
-                        Button(L10n.raw("录像", "Record", lang: languageSettings.current)) {
-                            selectedImages = []
+                        mediaOptionButton(
+                            title: L10n.raw("录像", "Record", lang: languageSettings.current),
+                            systemImage: "video.fill"
+                        ) {
                             showCameraVideo = true
                         }
-                        .buttonStyle(.plain)
                     }
+                    .padding(.vertical, 4)
+
+                    Text(L10n.raw("可同时添加视频与多图/GIF，刷动态时左右滑动切换", "Video, photos and GIFs can be combined; swipe horizontally in feed", lang: languageSettings.current))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
                 
                 Section(L10n.raw("位置", "Location", lang: languageSettings.current)) {
@@ -685,6 +796,14 @@ struct PostMomentView: View {
                             .font(.body)
                     }
                 }
+
+                if let hint = postDisabledHint, !viewModel.isPosting {
+                    Section {
+                        Text(hint)
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    }
+                }
             }
             .navigationTitle(L10n.raw("发布动态", "Post", lang: languageSettings.current))
             .navigationBarTitleDisplayMode(.inline)
@@ -693,22 +812,58 @@ struct PostMomentView: View {
                     Button(L10n.raw("取消", "Cancel", lang: languageSettings.current)) { dismiss() }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button(L10n.raw("发布", "Post", lang: languageSettings.current)) {
-                        // 自动定位模式下：使用定位到的文本
-                        let finalLocation = location.isEmpty ? nil : location
-                        viewModel.postMoment(
-                            content: content.isEmpty ? nil : content,
-                            images: selectedImages,
-                            video: selectedVideo,
-                            location: finalLocation
-                        )
-                        dismiss()
+                    if viewModel.isPosting {
+                        ProgressView()
+                    } else {
+                        Button(L10n.raw("发布", "Post", lang: languageSettings.current)) {
+                            let finalLocation = location.isEmpty ? nil : location
+                            Task {
+                                let ok = await viewModel.postMoment(
+                                    content: content.isEmpty ? nil : content,
+                                    images: selectedImages,
+                                    gifDataList: selectedGifData,
+                                    video: selectedVideo,
+                                    location: finalLocation,
+                                    visibility: visibility,
+                                    exceptedUserIds: Array(exceptedUserIds)
+                                )
+                                if ok {
+                                    dismiss()
+                                } else if viewModel.errorMessage != nil {
+                                    showPostError = true
+                                }
+                            }
+                        }
+                        .disabled(!canPost)
                     }
-                    .disabled(viewModel.isLoading)
+                }
+            }
+            .alert(
+                L10n.raw("无法发布", "Can't Post", lang: languageSettings.current),
+                isPresented: $showPostError
+            ) {
+                Button(L10n.raw("好的", "OK", lang: languageSettings.current)) {
+                    viewModel.errorMessage = nil
+                }
+            } message: {
+                Text(viewModel.errorMessage ?? L10n.raw("请稍后重试", "Please try again", lang: languageSettings.current))
+            }
+            .sheet(isPresented: $showPrivacyPicker) {
+                NavigationStack {
+                    MomentPrivacyPickerView(
+                        friendsViewModel: friendsViewModel,
+                        visibility: $visibility,
+                        exceptedUserIds: $exceptedUserIds
+                    )
+                    .environmentObject(languageSettings)
                 }
             }
             .sheet(isPresented: $showImagePicker) {
-                ImagePicker(selectedImages: $selectedImages, maxSelection: 9)
+                ImagePicker(
+                    selectedImages: $selectedImages,
+                    selectedGifData: $selectedGifData,
+                    maxSelection: 9
+                )
             }
             .sheet(isPresented: $showVideoPicker) {
                 VideoPicker(selectedVideo: $selectedVideo)
@@ -749,6 +904,37 @@ struct PostMomentView: View {
                 }
             }
         }
+    }
+
+    private func mediaOptionButton(
+        title: String,
+        systemImage: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundColor(AppTheme.accentGreen)
+                    .frame(height: 28)
+                Text(title)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 16)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(.secondarySystemGroupedBackground))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Color(.separator).opacity(0.35), lineWidth: 0.5)
+            )
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -866,12 +1052,13 @@ struct MomentCommentsView: View {
                             Button(action: {
                                 Task {
                                     isLoading = true
-                                    await viewModel.postComment(
+                                    let text = commentText
+                                    let ok = await viewModel.postComment(
                                         momentId: momentId, 
-                                        content: commentText,
+                                        content: text,
                                         replyToCommentId: viewModel.replyingToComment(for: momentId)?.id
                                     )
-                                    commentText = ""
+                                    if ok { commentText = "" }
                                     isLoading = false
                                 }
                             }) {
@@ -886,8 +1073,8 @@ struct MomentCommentsView: View {
                         }
                         .padding(.horizontal)
                         
-                        // AI评论按钮
-                        if viewModel.deletedFriends.count > 0 {
+                        // AI评论按钮（全局总开关默认关闭）
+                        if MomentsAICommentPrefs.isEnabled && viewModel.deletedFriends.count > 0 {
                             Button(action: {
                                 showAICommentSheet = true
                             }) {
@@ -1225,8 +1412,15 @@ struct VideoPlayerView: View {
 
 struct ImagePicker: UIViewControllerRepresentable {
     @Binding var selectedImages: [UIImage]
+    @Binding var selectedGifData: [Data]
     let maxSelection: Int
     @Environment(\.dismiss) var dismiss
+    
+    init(selectedImages: Binding<[UIImage]>, selectedGifData: Binding<[Data]> = .constant([]), maxSelection: Int) {
+        self._selectedImages = selectedImages
+        self._selectedGifData = selectedGifData
+        self.maxSelection = maxSelection
+    }
     
     func makeUIViewController(context: Context) -> PHPickerViewController {
         var config = PHPickerConfiguration()
@@ -1255,7 +1449,17 @@ struct ImagePicker: UIViewControllerRepresentable {
             parent.dismiss()
             
             for result in results {
-                result.itemProvider.loadObject(ofClass: UIImage.self) { object, error in
+                let provider = result.itemProvider
+                if provider.hasItemConformingToTypeIdentifier(UTType.gif.identifier) {
+                    provider.loadDataRepresentation(forTypeIdentifier: UTType.gif.identifier) { data, _ in
+                        guard let data else { return }
+                        DispatchQueue.main.async {
+                            self.parent.selectedGifData.append(data)
+                        }
+                    }
+                    continue
+                }
+                provider.loadObject(ofClass: UIImage.self) { object, _ in
                     if let image = object as? UIImage {
                         DispatchQueue.main.async {
                             self.parent.selectedImages.append(image)
@@ -1270,155 +1474,9 @@ struct ImagePicker: UIViewControllerRepresentable {
 // 用户资料视图（用于朋友圈点击头像）
 struct UserProfileView: View {
     let userId: Int
-    @Environment(\.dismiss) var dismiss
-    @EnvironmentObject var authViewModel: AuthViewModel
-    @EnvironmentObject var languageSettings: AppLanguageSettings
-    @State private var targetUser: User?
-    @State private var isLoading = true
 
-    private var themeColor: Color {
-        Color(hex: authViewModel.currentUser?.theme_color ?? "#07C160")
-    }
-    
     var body: some View {
-        NavigationView {
-            ScrollView {
-                VStack(spacing: 20) {
-                    if isLoading {
-                        ProgressView()
-                            .padding()
-                    } else if let user = targetUser {
-                        // 头像
-                        if let avatarUrl = user.avatar_url, !avatarUrl.isEmpty, let url = URL(string: avatarUrl) {
-                            SecureAsyncImage(url: url) { image in
-                                image
-                                    .resizable()
-                                    .aspectRatio(contentMode: .fill)
-                            } placeholder: {
-                                Circle()
-                                    .fill(Color.gray.opacity(0.3))
-                                    .frame(width: 80, height: 80)
-                            }
-                            .frame(width: 80, height: 80)
-                            .clipShape(Circle())
-                        } else {
-                            Circle()
-                                .fill(
-                                    LinearGradient(
-                                        gradient: Gradient(colors: [
-                                            themeColor,
-                                            themeColor.opacity(0.85)
-                                        ]),
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    )
-                                )
-                                .frame(width: 80, height: 80)
-                                .overlay(
-                                    Text(user.displayName.prefix(1).uppercased())
-                                        .font(.title)
-                                        .foregroundColor(.white)
-                                )
-                        }
-                        
-                        // 昵称
-                        Text(user.displayName)
-                            .font(.title2)
-                            .fontWeight(.semibold)
-                        
-                        // 邮箱（隐私保护：只在有 email 时显示）
-                        if let email = user.email, !email.isEmpty {
-                            Text(email)
-                                .font(.subheadline)
-                                .foregroundColor(.secondary)
-                        }
-                        
-                        Divider()
-                            .padding(.vertical)
-                        
-                        // 信息列表
-                        VStack(spacing: 0) {
-                            // 账号（隐私保护：只在有 email 时显示）
-                            if let email = user.email, !email.isEmpty {
-                                HStack {
-                                    Text(L10n.raw("账号", "Account", lang: languageSettings.current))
-                                        .foregroundColor(.secondary)
-                                    Spacer()
-                                    Text(email)
-                                }
-                                .padding()
-                                .background(Color(.systemBackground))
-                                
-                                Divider()
-                                    .padding(.leading)
-                            }
-                            
-                            Divider()
-                                .padding(.leading)
-                            
-                            HStack {
-                                Text(L10n.raw("昵称", "Nickname", lang: languageSettings.current))
-                                    .foregroundColor(.secondary)
-                                Spacer()
-                                Text(user.nickname ?? L10n.raw("未设置", "Not set", lang: languageSettings.current))
-                            }
-                            .padding()
-                            .background(Color(.systemBackground))
-                        }
-                        .cornerRadius(12)
-
-                        // 查看朋友圈（好友/本人权限由后端控制）
-                        NavigationLink {
-                            MomentsListView(
-                                title: L10n.raw("TA的朋友圈", "Their Moments", lang: languageSettings.current),
-                                source: .user(userId: userId)
-                            )
-                        } label: {
-                            HStack {
-                                Text(L10n.raw("TA的朋友圈", "Their Moments", lang: languageSettings.current))
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .foregroundColor(Color(.systemGray3))
-                            }
-                            .padding()
-                            .background(Color(.systemBackground))
-                            .cornerRadius(12)
-                        }
-                        .padding(.top, 12)
-                        .buttonStyle(.plain)
-                    } else {
-                        Text(L10n.raw("无法加载用户信息", "Unable to load user info", lang: languageSettings.current))
-                            .foregroundColor(.gray)
-                    }
-                }
-                .padding()
-            }
-            .navigationTitle(L10n.raw("个人资料", "Profile", lang: languageSettings.current))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button(L10n.raw("完成", "Done", lang: languageSettings.current)) {
-                        dismiss()
-                    }
-                }
-            }
-            .onAppear {
-                loadUserInfo()
-            }
-        }
-    }
-    
-    private func loadUserInfo() {
-        Task {
-            do {
-                // 调用API获取用户详细信息
-                let response = try await APIService.shared.getUserByIdAsync(userId: userId)
-                targetUser = response.user
-            } catch {
-                print("❌ 加载用户信息失败: \(error.localizedDescription)")
-            }
-            isLoading = false
-        }
+        OtherUserProfileSheet(userId: userId)
     }
 }
 

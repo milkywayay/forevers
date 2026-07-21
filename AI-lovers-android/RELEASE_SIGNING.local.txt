@@ -1,0 +1,9 @@
+# 正式签名信息 — 请妥善保管，勿提交 Git
+生成时间: 2026-07-13 23:55:46
+密钥库文件: AI-lovers-android/ailovers-release.jks
+别名 (alias): ailovers
+密钥库密码: HMZd6pi5npU8xPr3Tl6U
+密钥密码: HMZd6pi5npU8xPr3Tl6U（PKCS12 与密钥库密码相同）
+
+查看 SHA1/SHA256（微信/支付宝/应用商店备案用）:
+keytool -list -v -keystore ailovers-release.jks -alias ailovers -storepass HMZd6pi5npU8xPr3Tl6U

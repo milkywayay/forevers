@@ -1,0 +1,15 @@
+{
+  "originHash" : "eba5a974e30f0ba245fdb5b518488428b86766089b8a51eb60c1de47eaca7e43",
+  "pins" : [
+    {
+      "identity" : "trtc_swiftpm",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/Tencent-RTC/TRTC_SwiftPM.git",
+      "state" : {
+        "branch" : "main",
+        "revision" : "7c8080768bb6b9fa19a2d0c144968f6a8ed88a48"
+      }
+    }
+  ],
+  "version" : 3
+}

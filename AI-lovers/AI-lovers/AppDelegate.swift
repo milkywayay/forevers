@@ -36,6 +36,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                 }
             }
         }
+        _ = WeChatBridge.registerApp()
         return true
     }
 
@@ -52,6 +53,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         #if DEBUG
         print("🔔 [Push] didFailToRegister: \(error.localizedDescription)")
         #endif
+    }
+
+    func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
+        if WeChatBridge.handleOpenURL(url) {
+            return true
+        }
+        return false
     }
 }
 

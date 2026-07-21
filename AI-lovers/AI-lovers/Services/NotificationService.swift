@@ -58,13 +58,14 @@ class NotificationService: NSObject {
     
     // MARK: - 本地通知
     
-    /// 发送新消息通知
+    /// 发送新消息通知（带对方头像）
     func sendMessageNotification(
         title: String,
         body: String,
         sessionId: Int,
         senderId: Int,
         messageId: Int,
+        avatarURL: String? = nil,
         sound: Bool = true,
         currentSessionId: Int? = nil
     ) {
@@ -72,14 +73,17 @@ class NotificationService: NSObject {
             print("🔔 [NotificationService] 消息通知已关闭")
             return
         }
+
+        if MuteStore.isMuted(sessionId) {
+            print("🔔 [NotificationService] 会话已免打扰，跳过通知 sessionId=\(sessionId)")
+            return
+        }
         
-        // 如果消息属于当前打开的会话，不发送通知
         if let currentId = currentSessionId, currentId == sessionId {
             print("🔔 [NotificationService] 消息属于当前会话，不发送通知")
             return
         }
         
-        // 同一会话短时间去重，避免同一条消息推送两次
         let now = Date()
         if let last = lastMessageNotificationTimeBySession[sessionId], now.timeIntervalSince(last) < messageNotificationDedupeInterval {
             print("🔔 [NotificationService] 跳过重复通知 sessionId=\(sessionId)")
@@ -87,43 +91,33 @@ class NotificationService: NSObject {
         }
         lastMessageNotificationTimeBySession[sessionId] = now
         
-        // 检查应用是否在前台
-        let appState = UIApplication.shared.applicationState
-        if appState == .active {
-            // 应用在前台，检查是否在聊天界面
-            // 这里假设如果应用在前台，用户可能正在查看，所以不发送通知
-            // 但为了更好的体验，我们仍然发送通知，但可以设置静音
+        if UIApplication.shared.applicationState == .active {
             print("🔔 [NotificationService] 应用在前台，发送静音通知")
         }
-        
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
-        content.sound = sound ? .default : nil
-        content.badge = NSNumber(value: UIApplication.shared.applicationIconBadgeNumber + 1)
-        content.categoryIdentifier = "MESSAGE"
-        
-        // 添加用户信息，用于点击跳转
-        content.userInfo = [
-            "type": "message",
-            "sessionId": sessionId,
-            "senderId": senderId,
-            "messageId": messageId
-        ]
-        
-        // 立即触发
-        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 0.1, repeats: false)
-        let request = UNNotificationRequest(
-            identifier: "message_\(messageId)_\(Date().timeIntervalSince1970)",
-            content: content,
-            trigger: trigger
-        )
-        
-        UNUserNotificationCenter.current().add(request) { error in
-            if let error = error {
+
+        let badge = UIApplication.shared.applicationIconBadgeNumber + 1
+        Task { @MainActor in
+            let content = await MessageNotificationPresenter.buildMessageContent(
+                title: title,
+                body: body,
+                sessionId: sessionId,
+                senderId: senderId,
+                messageId: messageId,
+                avatarURL: avatarURL,
+                sound: sound,
+                badge: badge
+            )
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 0.1, repeats: false)
+            let request = UNNotificationRequest(
+                identifier: "message_\(messageId)_\(Date().timeIntervalSince1970)",
+                content: content,
+                trigger: trigger
+            )
+            do {
+                try await UNUserNotificationCenter.current().add(request)
+                print("🔔 [NotificationService] ✅ 消息通知已发送: \(title) avatar=\(avatarURL != nil)")
+            } catch {
                 print("🔔 [NotificationService] 发送消息通知失败: \(error.localizedDescription)")
-            } else {
-                print("🔔 [NotificationService] ✅ 消息通知已发送: \(title)")
             }
         }
     }
@@ -168,6 +162,40 @@ class NotificationService: NSObject {
                 print("🔔 [NotificationService] 发送朋友圈通知失败: \(error.localizedDescription)")
             } else {
                 print("🔔 [NotificationService] ✅ 朋友圈通知已发送: \(title)")
+            }
+        }
+    }
+
+    /// 好友开播通知
+    func sendLiveNotification(
+        title: String,
+        body: String,
+        liveId: Int,
+        hostId: Int,
+        sound: Bool = true
+    ) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = sound ? .default : nil
+        content.badge = NSNumber(value: UIApplication.shared.applicationIconBadgeNumber + 1)
+        content.categoryIdentifier = "LIVE"
+        content.userInfo = [
+            "type": "friend_live",
+            "liveId": liveId,
+            "live_id": liveId,
+            "hostId": hostId,
+            "actorId": hostId
+        ]
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 0.1, repeats: false)
+        let request = UNNotificationRequest(
+            identifier: "live_\(liveId)_\(Date().timeIntervalSince1970)",
+            content: content,
+            trigger: trigger
+        )
+        UNUserNotificationCenter.current().add(request) { error in
+            if let error = error {
+                print("🔔 [NotificationService] 直播通知失败: \(error.localizedDescription)")
             }
         }
     }
@@ -262,6 +290,7 @@ class NotificationService: NSObject {
     func updateBadge(count: Int) {
         DispatchQueue.main.async {
             UIApplication.shared.applicationIconBadgeNumber = count
+            WidgetSharedStore.writeUnreadCount(count)
             print("🔔 [NotificationService] 角标已更新: \(count)")
         }
     }
@@ -363,6 +392,12 @@ extension NotificationService: UNUserNotificationCenterDelegate {
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
+        let userInfo = notification.request.content.userInfo
+        if let sessionId = Self.extractSessionId(from: userInfo), MuteStore.isMuted(sessionId) {
+            print("🔔 [NotificationService] 前台免打扰，不展示横幅 sessionId=\(sessionId)")
+            completionHandler([])
+            return
+        }
         // 即使在前台也显示通知
         if #available(iOS 14.0, *) {
             completionHandler([.banner, .sound, .badge, .list])
@@ -403,14 +438,19 @@ extension NotificationService: UNUserNotificationCenterDelegate {
         switch type {
         case "message":
             if let sessionId = Self.extractSessionId(from: userInfo) {
+                let chatType = Self.extractChatType(from: userInfo)
+                PendingDeepLinkStore.store(sessionId: sessionId, chatType: chatType)
                 NotificationCenter.default.post(
-                    name: NSNotification.Name("OpenChatSession"),
+                    name: NSNotification.Name("OpenSessionFromPush"),
                     object: nil,
-                    userInfo: ["sessionId": sessionId]
+                    userInfo: [
+                        "sessionId": sessionId,
+                        "chatType": chatType as Any
+                    ]
                 )
             }
             
-        case "moment_like", "moment_comment":
+        case "moment_like", "moment_comment", "moment_ai_comment", "moment_comment_reply", "new_moment":
             if let momentId = Self.extractMomentId(from: userInfo) {
                 NotificationCenter.default.post(
                     name: NSNotification.Name("OpenMoment"),
@@ -446,6 +486,15 @@ extension NotificationService: UNUserNotificationCenterDelegate {
                     name: NSNotification.Name("OpenChatSession"),
                     object: nil,
                     userInfo: ["sessionId": sessionId]
+                )
+            }
+
+        case "friend_live":
+            if let liveId = Self.extractLiveId(from: userInfo) {
+                NotificationCenter.default.post(
+                    name: NSNotification.Name("OpenLive"),
+                    object: nil,
+                    userInfo: ["liveId": liveId]
                 )
             }
             
@@ -516,6 +565,16 @@ extension NotificationService: UNUserNotificationCenterDelegate {
         return nil
     }
 
+    static func extractChatType(from userInfo: [AnyHashable: Any]) -> String? {
+        if let s = userInfo["chatType"] as? String, !s.isEmpty { return s }
+        if let s = userInfo["chat_type"] as? String, !s.isEmpty { return s }
+        if let payload = userInfo["payload"] as? [AnyHashable: Any] {
+            if let s = payload["chatType"] as? String, !s.isEmpty { return s }
+            if let s = payload["chat_type"] as? String, !s.isEmpty { return s }
+        }
+        return nil
+    }
+
     static func extractMomentId(from userInfo: [AnyHashable: Any]) -> Int? {
         if let id = parseIntValue(userInfo["momentId"]) { return id }
         if let id = parseIntValue(userInfo["moment_id"]) { return id }
@@ -547,6 +606,16 @@ extension NotificationService: UNUserNotificationCenterDelegate {
         if let payload = userInfo["payload"] as? [AnyHashable: Any] {
             if let id = parseIntValue(payload["group_id"]) { return id }
             if let id = parseIntValue(payload["groupId"]) { return id }
+        }
+        return nil
+    }
+
+    static func extractLiveId(from userInfo: [AnyHashable: Any]) -> Int? {
+        if let id = parseIntValue(userInfo["liveId"]) { return id }
+        if let id = parseIntValue(userInfo["live_id"]) { return id }
+        if let payload = userInfo["payload"] as? [AnyHashable: Any] {
+            if let id = parseIntValue(payload["liveId"]) { return id }
+            if let id = parseIntValue(payload["live_id"]) { return id }
         }
         return nil
     }

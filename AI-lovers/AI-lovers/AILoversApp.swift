@@ -2,6 +2,10 @@ import SwiftUI
 
 @main
 struct AILoversApp: App {
+    init() {
+        ServerRegionRouter.ensureResolved()
+        NavigationControllerTabBarHider.installIfNeeded()
+    }
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var authViewModel = AuthViewModel()
     @StateObject private var languageSettings = AppLanguageSettings()
@@ -39,6 +43,13 @@ struct AILoversApp: App {
                     .environmentObject(languageSettings)
             }
             .onOpenURL { url in
+                if WeChatBridge.handleOpenURL(url) {
+                    return
+                }
+                if url.scheme == "forevers", url.host == "safepay" || url.host == "pay" {
+                    NotificationCenter.default.post(name: NSNotification.Name("PaymentReturn"), object: nil, userInfo: ["url": url.absoluteString])
+                    return
+                }
                 if let userId = UserQRCode.parseUserId(from: url.absoluteString) {
                     NotificationCenter.default.post(
                         name: NSNotification.Name("OpenUserFromQRCode"),

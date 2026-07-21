@@ -5,10 +5,11 @@ import Foundation
 struct AppNotification: Codable, Identifiable {
     let id: Int
     let user_id: Int
-    let type: String // moment_like | moment_comment | moment_ai_comment
+    let type: String // moment_like | moment_comment | moment_ai_comment | friend_live
     let actor_id: Int
     let moment_id: Int?
     let comment_id: Int?
+    let live_id: Int?
     let is_read: Bool?
     let created_at: String
 
@@ -19,9 +20,7 @@ struct AppNotification: Codable, Identifiable {
     let comment_preview: String?
 
     var timestamp: Date? {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.date(from: created_at) ?? ISO8601DateFormatter().date(from: created_at)
+        DateParsing.date(from: created_at)
     }
 }
 

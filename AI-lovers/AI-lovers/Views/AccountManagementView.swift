@@ -59,6 +59,7 @@ struct AccountManagementView: View {
             }
         }
         .navigationTitle(L10n.t(.accountManagement, lang: languageSettings.current))
+        .hidesMainTabBar()
         .onAppear { accountManager.loadAccounts() }
         .sheet(isPresented: $showAddAccount) {
             LoginView()

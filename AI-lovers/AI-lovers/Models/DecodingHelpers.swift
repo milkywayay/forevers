@@ -17,5 +17,16 @@ extension KeyedDecodingContainer {
         }
         return nil
     }
+
+    /// Required Bool that also accepts Int / String encodings.
+    func decodeBoolOrInt(forKey key: Key) throws -> Bool {
+        if let b = try decodeBoolOrIntIfPresent(forKey: key) {
+            return b
+        }
+        throw DecodingError.keyNotFound(
+            key,
+            DecodingError.Context(codingPath: codingPath, debugDescription: "Expected Bool/Int/String for \(key.stringValue)")
+        )
+    }
 }
 

@@ -27,11 +27,11 @@ final class LocationManager: NSObject, ObservableObject, CLLocationManagerDelega
         case .notDetermined:
             manager.requestWhenInUseAuthorization()
         case .restricted, .denied:
-            lastError = "定位权限未开启"
+            lastError = L10n.raw("定位权限未开启", "Location permission denied", lang: L10n.lang)
         case .authorizedAlways, .authorizedWhenInUse:
             manager.requestLocation()
         @unknown default:
-            lastError = "定位状态未知"
+            lastError = L10n.raw("定位状态未知", "Unknown location status", lang: L10n.lang)
         }
     }
 
@@ -76,7 +76,7 @@ final class LocationManager: NSObject, ObservableObject, CLLocationManagerDelega
             currentPlaceText = parts.prefix(3).joined(separator: " ")
         } catch {
             currentPlaceText = ""
-            lastError = "定位解析失败"
+            lastError = L10n.raw("定位解析失败", "Failed to resolve location", lang: L10n.lang)
         }
     }
 }

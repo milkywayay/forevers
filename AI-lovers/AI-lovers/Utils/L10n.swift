@@ -220,6 +220,7 @@ enum L10n {
         case "audio": return raw("[语音]", "[Audio]", lang: lang)
         case "file": return raw("[文件]", "[File]", lang: lang)
         case "location": return raw("[位置]", "[Location]", lang: lang)
+        case "sticker": return raw("[表情]", "[Sticker]", lang: lang)
         default: return raw("[消息]", "[Message]", lang: lang)
         }
     }

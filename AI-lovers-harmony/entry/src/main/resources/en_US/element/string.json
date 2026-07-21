@@ -1,0 +1,11 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "VanishWord HarmonyOS entry module" },
+    { "name": "EntryAbility_desc", "value": "VanishWord main ability" },
+    { "name": "EntryAbility_label", "value": "VanishWord" },
+    { "name": "perm_camera", "value": "Used to capture moments and avatars" },
+    { "name": "perm_mic", "value": "Used for voice messages" },
+    { "name": "perm_location", "value": "Used to attach location to moments" },
+    { "name": "perm_media", "value": "Used to pick photos and videos" }
+  ]
+}

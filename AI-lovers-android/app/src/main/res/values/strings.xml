@@ -38,6 +38,8 @@
     <string name="tab_chat">聊天</string>
     <string name="tab_contacts">联系人</string>
     <string name="tab_moments">朋友圈</string>
+    <string name="tab_moments_video">动态</string>
+    <string name="tab_ai">AI</string>
     <string name="tab_profile">我的</string>
     
     <!-- 聊天 -->

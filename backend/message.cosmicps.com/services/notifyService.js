@@ -282,21 +282,34 @@ class NotifyService {
 
   resolveEmailLang(lang) {
     const v = String(lang || '').toLowerCase().trim();
-    if (v === 'en' || v.startsWith('en-') || v === 'english') return 'en';
+    if (!v) return 'zh';
+    // Accept-Language: en-US,en;q=0.9,zh-CN;q=0.8
+    const primary = v.split(',')[0].trim().split(';')[0].trim();
+    if (primary === 'en' || primary.startsWith('en-') || primary === 'english') return 'en';
+    if (v === 'en' || v.startsWith('en-') || v === 'english' || /(^|,)\s*en([-_]|$|;)/.test(v)) return 'en';
     return 'zh';
+  }
+
+  /** 中文：浮生寰语；英文：VanishWord（可用环境变量覆盖） */
+  brandName(lang) {
+    const l = this.resolveEmailLang(lang);
+    if (l === 'en') {
+      return process.env.EMAIL_FROM_NAME_EN || 'VanishWord';
+    }
+    return this.emailFromName || process.env.EMAIL_FROM_NAME_ZH || '浮生寰语';
   }
 
   getEmailCopy(lang, kind = 'register') {
     const l = this.resolveEmailLang(lang);
+    const brand = this.brandName(l);
     if (l === 'en') {
-      const brand = 'Forevers';
       if (kind === 'reset') {
         return {
           lang: l,
           brand,
-          subject: 'Forevers Password Reset Code',
+          subject: process.env.EMAIL_SUBJECT_RESET_PASSWORD_EN || `${brand} Password Reset Code`,
           registerTitle: null,
-          resetTitle: 'Use the code below to reset your Forevers password:',
+          resetTitle: `Use the code below to reset your ${brand} password:`,
           validity: 'This code expires in 10 minutes.',
           registerFooter: null,
           resetFooter: 'If you did not request this, please secure your account immediately.',
@@ -308,8 +321,8 @@ class NotifyService {
       return {
         lang: l,
         brand,
-        subject: 'Forevers Verification Code',
-        registerTitle: 'Use the code below to complete your Forevers registration:',
+        subject: process.env.EMAIL_SUBJECT_REGISTER_EN || `${brand} Verification Code`,
+        registerTitle: `Use the code below to complete your ${brand} registration:`,
         resetTitle: null,
         validity: 'This code expires in 10 minutes.',
         registerFooter: 'If you did not request this, you can ignore this email.',
@@ -320,14 +333,13 @@ class NotifyService {
       };
     }
 
-    const brand = this.emailFromName || '浮生寰语';
     if (kind === 'reset') {
       return {
         lang: l,
         brand,
         subject: this.emailSubjectResetPassword,
         registerTitle: null,
-        resetTitle: '您正在重置浮生寰语账号密码，请使用以下验证码：',
+        resetTitle: `您正在重置${brand}账号密码，请使用以下验证码：`,
         validity: '验证码 10 分钟内有效。',
         registerFooter: null,
         resetFooter: '如非本人操作，请立即修改密码。',
@@ -340,7 +352,7 @@ class NotifyService {
       lang: l,
       brand,
       subject: this.emailSubjectRegister,
-      registerTitle: '您正在注册浮生寰语账号，请使用以下验证码完成验证：',
+      registerTitle: `您正在注册${brand}账号，请使用以下验证码完成验证：`,
       resetTitle: null,
       validity: '验证码 10 分钟内有效。',
       registerFooter: '如非本人操作，请忽略本邮件。',

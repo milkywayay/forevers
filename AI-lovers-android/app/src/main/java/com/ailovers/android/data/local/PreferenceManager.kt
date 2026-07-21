@@ -124,9 +124,33 @@ object PreferenceManager {
      * 保存用户登录状态
      */
     fun saveLoginState(token: String, userId: Int) {
-        putString(Constants.PREF_AUTH_TOKEN, token)
-        putInt(Constants.PREF_USER_ID, userId)
-        putBoolean(Constants.PREF_IS_LOGGED_IN, true)
+        prefs.edit()
+            .putString(Constants.PREF_AUTH_TOKEN, token)
+            .putInt(Constants.PREF_USER_ID, userId)
+            .putBoolean(Constants.PREF_IS_LOGGED_IN, true)
+            .commit()
+    }
+
+    fun saveUserJson(json: String) {
+        putString(Constants.PREF_USER_JSON, json)
+    }
+
+    fun getUserJson(): String = getString(Constants.PREF_USER_JSON, "")
+
+    fun getPinnedSessionIds(): List<Int> {
+        return getStringSet(Constants.PREF_PINNED_SESSIONS).mapNotNull { it.toIntOrNull() }
+    }
+
+    fun savePinnedSessionIds(ids: List<Int>) {
+        putStringSet(Constants.PREF_PINNED_SESSIONS, ids.map { it.toString() }.toSet())
+    }
+
+    fun getMutedSessionIds(): Set<Int> {
+        return getStringSet(Constants.PREF_MUTED_SESSIONS).mapNotNull { it.toIntOrNull() }.toSet()
+    }
+
+    fun saveMutedSessionIds(ids: Set<Int>) {
+        putStringSet(Constants.PREF_MUTED_SESSIONS, ids.map { it.toString() }.toSet())
     }
     
     /**
@@ -135,6 +159,7 @@ object PreferenceManager {
     fun clearLoginState() {
         remove(Constants.PREF_AUTH_TOKEN)
         remove(Constants.PREF_USER_ID)
+        remove(Constants.PREF_USER_JSON)
         putBoolean(Constants.PREF_IS_LOGGED_IN, false)
     }
     

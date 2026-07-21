@@ -1,31 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Dark theme -->
     <style name="Theme.AILovers" parent="Theme.MaterialComponents.DayNight.NoActionBar">
-        <!-- Primary brand color -->
         <item name="colorPrimary">@color/primary_night</item>
         <item name="colorPrimaryVariant">@color/primary_dark_night</item>
         <item name="colorOnPrimary">@android:color/black</item>
-        
-        <!-- Secondary brand color -->
         <item name="colorSecondary">@color/accent_night</item>
         <item name="colorSecondaryVariant">@color/accent_night</item>
         <item name="colorOnSecondary">@android:color/black</item>
-        
-        <!-- Status bar color -->
         <item name="android:statusBarColor">?attr/colorPrimaryVariant</item>
-        
-        <!-- Text colors -->
         <item name="android:textColorPrimary">@color/text_primary_night</item>
         <item name="android:textColorSecondary">@color/text_secondary_night</item>
         <item name="android:textColorHint">@color/text_hint_night</item>
-        
-        <!-- Background colors -->
         <item name="android:colorBackground">@color/background_night</item>
-        
-        <!-- Custom attributes -->
-        <item name="dividerColor">@color/divider_night</item>
-        <item name="bubbleSentColor">@color/bubble_sent_night</item>
-        <item name="bubbleReceivedColor">@color/bubble_received_night</item>
     </style>
 </resources>

@@ -4,6 +4,7 @@ const { authenticate } = require('../middleware/auth');
 const { pool } = require('../config/database');
 const { getIO, emitToUser } = require('../services/realtime');
 const { sendToDeviceToken, formatMessagePushBody, sendMessagePush } = require('../services/push');
+const { parseBool01, escapeLike, isSessionMuted } = require('../utils/helpers');
 
 function normalizeMediaUrl(req, url) {
   if (!url) return url;
@@ -16,6 +17,29 @@ function normalizeMediaUrl(req, url) {
   return url;
 }
 
+function toIso(value) {
+  if (value == null) return value;
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === 'string') {
+    const s = value.trim();
+    if (!s) return value;
+    // 已带 Z / 偏移
+    if (/[zZ]|[+-]\d{2}:?\d{2}$/.test(s)) {
+      const d = new Date(s);
+      if (!Number.isNaN(d.getTime())) return d.toISOString();
+    }
+    // MySQL DATETIME 无时区：按中国墙钟 (+08:00) 再转 UTC ISO
+    const m = s.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(\.\d+)?$/);
+    if (m) {
+      const d = new Date(`${m[1]}T${m[2]}${m[3] || ''}+08:00`);
+      if (!Number.isNaN(d.getTime())) return d.toISOString();
+    }
+    const d = new Date(s);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
+  return value;
+}
+
 function normalizeMessageMedia(req, msg) {
   if (!msg) return msg;
   msg.file_url = normalizeMediaUrl(req, msg.file_url);
@@ -23,7 +47,120 @@ function normalizeMessageMedia(req, msg) {
   if (msg.sender_avatar && msg.sender_avatar.startsWith('/')) {
     msg.sender_avatar = normalizeMediaUrl(req, msg.sender_avatar);
   }
+  if (msg.created_at != null) msg.created_at = toIso(msg.created_at);
   return msg;
+}
+
+function normalizeSessionRow(session) {
+  if (!session) return session;
+  if (session.last_message_at != null) session.last_message_at = toIso(session.last_message_at);
+  if (session.created_at != null) session.created_at = toIso(session.created_at);
+  if (session.is_pinned != null) session.is_pinned = Boolean(Number(session.is_pinned));
+  if (session.is_muted != null) session.is_muted = Boolean(Number(session.is_muted));
+  return session;
+}
+
+/**
+ * Real chat dual-writes messages with different IDs per session.
+ * Map max mirrored message id: same sender_id + content + message_type + |created_at|<=15s.
+ */
+async function mapMirroredMessageMaxId(fromSessionId, toSessionId, senderIdFilter, maxFromId) {
+  if (!fromSessionId || !toSessionId || !senderIdFilter || !maxFromId) return null;
+  const [rows] = await pool.execute(
+    `SELECT MAX(mto.id) AS mapped_max
+     FROM messages mfrom
+     INNER JOIN messages mto
+       ON mto.session_id = ?
+       AND mto.sender_id = mfrom.sender_id
+       AND mto.content <=> mfrom.content
+       AND mto.message_type = mfrom.message_type
+       AND ABS(TIMESTAMPDIFF(SECOND, mto.created_at, mfrom.created_at)) <= 15
+     WHERE mfrom.session_id = ?
+       AND mfrom.id <= ?
+       AND mfrom.sender_id = ?`,
+    [toSessionId, fromSessionId, maxFromId, senderIdFilter]
+  );
+  const val = rows[0]?.mapped_max;
+  if (val == null) return null;
+  const n = parseInt(val, 10);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** 真实单聊：通知对端已读（对端用自己的 sessionId / 消息 ID 空间） */
+async function notifyPeerRead(reqUserId, sessionRow, lastReadMessageId) {
+  try {
+    if (!sessionRow || !lastReadMessageId) return;
+    if (sessionRow.chat_type !== 'real') return;
+    const peerId = sessionRow.target_user_id ? parseInt(sessionRow.target_user_id, 10) : null;
+    if (!peerId) return;
+    const mySessionId = sessionRow.id ? parseInt(sessionRow.id, 10) : null;
+    if (!mySessionId) return;
+
+    const [peerSessions] = await pool.execute(
+      `SELECT id FROM chat_sessions
+       WHERE user_id = ? AND chat_type = 'real' AND target_user_id = ?
+       LIMIT 1`,
+      [peerId, reqUserId]
+    );
+    if (!peerSessions.length) return;
+    const peerSessionId = peerSessions[0].id;
+
+    // A 已读到 lastReadMessageId：映射「对端发出」的消息到对端 session 的 ID
+    const mappedMax = await mapMirroredMessageMaxId(
+      mySessionId,
+      peerSessionId,
+      peerId,
+      parseInt(lastReadMessageId, 10) || lastReadMessageId
+    );
+    if (mappedMax == null) return;
+
+    emitToUser(peerId, 'message_read', {
+      sessionId: peerSessionId,
+      userId: reqUserId,
+      lastReadMessageId: mappedMax,
+    });
+  } catch (e) {
+    console.warn('notifyPeerRead failed:', e.message);
+  }
+}
+
+async function getPeerLastReadMessageId(reqUserId, sessionRow) {
+  try {
+    if (!sessionRow) return null;
+    if (sessionRow.chat_type !== 'real') return null;
+    const peerId = sessionRow.target_user_id ? parseInt(sessionRow.target_user_id, 10) : null;
+    if (!peerId) return null;
+    const mySessionId = sessionRow.id ? parseInt(sessionRow.id, 10) : null;
+    if (!mySessionId) return null;
+
+    const [peerSessions] = await pool.execute(
+      `SELECT id FROM chat_sessions
+       WHERE user_id = ? AND chat_type = 'real' AND target_user_id = ?
+       LIMIT 1`,
+      [peerId, reqUserId]
+    );
+    if (!peerSessions.length) return null;
+
+    const [reads] = await pool.execute(
+      `SELECT last_read_message_id FROM session_reads WHERE user_id = ? AND session_id = ?`,
+      [peerId, peerSessions[0].id]
+    );
+    if (!reads.length) return null;
+    const peerCursor = parseInt(reads[0].last_read_message_id, 10) || 0;
+    if (!peerCursor) return 0;
+
+    // B 的游标在 B 的 ID 空间：映射「A 发出且 B 已读」的消息到 A 的 session ID
+    const mappedMax = await mapMirroredMessageMaxId(
+      peerSessions[0].id,
+      mySessionId,
+      reqUserId,
+      peerCursor
+    );
+    return mappedMax;
+  } catch (e) {
+    console.warn('getPeerLastReadMessageId failed:', e.message);
+    return null;
+  }
 }
 
 async function getOrCreateGroupSession(userId, groupId, title) {
@@ -62,7 +199,10 @@ async function dissolveGroupIfEmpty(groupId) {
 async function notifyGroupRemoved(targetUserId, groupId, groupName, reason = 'removed') {
   try {
     emitToUser(targetUserId, 'group_member_removed', { group_id: groupId, groupId });
-    const [[row]] = await pool.execute('SELECT apns_device_token FROM users WHERE id = ?', [targetUserId]);
+    const [[row]] = await pool.execute(
+      'SELECT apns_device_token, apns_env, apns_bundle_id FROM users WHERE id = ?',
+      [targetUserId]
+    );
     if (row?.apns_device_token) {
       const body = reason === 'self'
         ? `你已退出群聊「${groupName || ''}」`
@@ -71,6 +211,8 @@ async function notifyGroupRemoved(targetUserId, groupId, groupName, reason = 're
         title: '群聊',
         body,
         payload: { type: 'group_removed', group_id: groupId, groupId },
+        apnsEnv: row.apns_env,
+        bundleId: row.apns_bundle_id,
       });
     }
   } catch (e) {
@@ -120,6 +262,8 @@ router.get('/sessions', authenticate, async (req, res) => {
         g.avatar_url as group_avatar,
         vc.name as virtual_character_name,
         vc.avatar_url as virtual_character_avatar,
+        COALESCE(sp.is_pinned, 0) as is_pinned,
+        COALESCE(sp.is_muted, 0) as is_muted,
         (SELECT content FROM messages 
          WHERE session_id = cs.id 
          ORDER BY created_at DESC LIMIT 1) as last_message,
@@ -128,15 +272,87 @@ router.get('/sessions', authenticate, async (req, res) => {
       LEFT JOIN users u1 ON cs.target_user_id = u1.id
       LEFT JOIN \`groups\` g ON cs.group_id = g.id
       LEFT JOIN virtual_characters vc ON cs.virtual_character_id = vc.id
+      LEFT JOIN session_preferences sp ON sp.user_id = cs.user_id AND sp.session_id = cs.id
       LEFT JOIN group_members gm ON cs.group_id = gm.group_id AND gm.user_id = ?
       WHERE cs.user_id = ? AND (cs.chat_type != 'group' OR gm.user_id IS NOT NULL)
-      ORDER BY cs.last_message_at DESC, cs.created_at DESC
+      ORDER BY COALESCE(sp.is_pinned, 0) DESC, cs.last_message_at DESC, cs.created_at DESC
     `, [req.user.id, req.user.id, req.user.id, req.user.id]);
 
-    res.json({ sessions });
+    res.json({ sessions: sessions.map(normalizeSessionRow) });
   } catch (error) {
     console.error('获取会话列表错误:', error);
     res.status(500).json({ error: '获取会话列表失败' });
+  }
+});
+
+// 消息全文搜索（会话内或跨会话）
+router.get('/messages/search', authenticate, async (req, res) => {
+  try {
+    const q = (req.query.q || '').toString().trim();
+    if (!q || q.length < 1) {
+      return res.status(400).json({ error: '搜索关键词不能为空' });
+    }
+    const pattern = `%${escapeLike(q)}%`;
+    const sessionIdRaw = req.query.session_id;
+    const sessionId = sessionIdRaw != null && sessionIdRaw !== ''
+      ? parseInt(sessionIdRaw, 10)
+      : null;
+
+    let messages;
+    if (sessionId && Number.isFinite(sessionId)) {
+      const [owned] = await pool.execute(
+        `SELECT cs.id FROM chat_sessions cs
+         LEFT JOIN group_members gm ON cs.group_id = gm.group_id AND gm.user_id = ?
+         WHERE cs.id = ? AND (cs.user_id = ? OR (cs.chat_type = 'group' AND gm.user_id = ?))`,
+        [req.user.id, sessionId, req.user.id, req.user.id]
+      );
+      if (!owned.length) {
+        return res.status(404).json({ error: '会话不存在' });
+      }
+      [messages] = await pool.execute(
+        `SELECT m.id, m.session_id, m.content, m.message_type, m.created_at, m.sender_id
+         FROM messages m
+         WHERE m.session_id = ?
+           AND (m.is_recalled = 0 OR m.is_recalled IS NULL)
+           AND m.content LIKE ? ESCAPE '\\\\'
+         ORDER BY m.created_at DESC
+         LIMIT 50`,
+        [sessionId, pattern]
+      );
+    } else {
+      // 全局搜索默认仅扫最近 365 天，限制全表扫描
+      [messages] = await pool.execute(
+        `SELECT m.id, m.session_id, m.content, m.message_type, m.created_at, m.sender_id
+         FROM messages m
+         INNER JOIN chat_sessions cs ON cs.id = m.session_id
+         LEFT JOIN group_members gm ON cs.group_id = gm.group_id AND gm.user_id = ?
+         WHERE (cs.user_id = ? OR (cs.chat_type = 'group' AND gm.user_id = ?))
+           AND (m.is_recalled = 0 OR m.is_recalled IS NULL)
+           AND m.created_at >= DATE_SUB(NOW(), INTERVAL 365 DAY)
+           AND m.content LIKE ? ESCAPE '\\\\'
+         ORDER BY m.created_at DESC
+         LIMIT 50`,
+        [req.user.id, req.user.id, req.user.id, pattern]
+      );
+    }
+
+    const results = messages.map((m) => {
+      let snippet = m.content || '';
+      if (snippet.length > 120) snippet = `${snippet.slice(0, 117)}...`;
+      return {
+        id: m.id,
+        session_id: m.session_id,
+        content: snippet,
+        message_type: m.message_type,
+        sender_id: m.sender_id,
+        created_at: toIso(m.created_at),
+      };
+    });
+
+    res.json({ messages: results });
+  } catch (error) {
+    console.error('消息搜索错误:', error);
+    res.status(500).json({ error: '消息搜索失败' });
   }
 });
 
@@ -154,6 +370,8 @@ router.get('/sessions/:sessionId', authenticate, async (req, res) => {
         g.avatar_url as group_avatar,
         vc.name as virtual_character_name,
         vc.avatar_url as virtual_character_avatar,
+        COALESCE(sp.is_pinned, 0) as is_pinned,
+        COALESCE(sp.is_muted, 0) as is_muted,
         (SELECT content FROM messages 
          WHERE session_id = cs.id 
          ORDER BY created_at DESC LIMIT 1) as last_message,
@@ -162,6 +380,7 @@ router.get('/sessions/:sessionId', authenticate, async (req, res) => {
       LEFT JOIN users u1 ON cs.target_user_id = u1.id
       LEFT JOIN \`groups\` g ON cs.group_id = g.id
       LEFT JOIN virtual_characters vc ON cs.virtual_character_id = vc.id
+      LEFT JOIN session_preferences sp ON sp.user_id = cs.user_id AND sp.session_id = cs.id
       LEFT JOIN group_members gm ON cs.group_id = gm.group_id AND gm.user_id = ?
       WHERE cs.id = ? AND (cs.user_id = ? OR (cs.chat_type = 'group' AND gm.user_id = ?))
     `, [req.user.id, req.user.id, req.user.id, sessionId, req.user.id, req.user.id]);
@@ -170,7 +389,7 @@ router.get('/sessions/:sessionId', authenticate, async (req, res) => {
       return res.status(404).json({ error: '会话不存在' });
     }
 
-    res.json({ session: sessions[0] });
+    res.json({ session: normalizeSessionRow(sessions[0]) });
   } catch (error) {
     console.error('获取会话信息错误:', error);
     res.status(500).json({ error: '获取会话信息失败' });
@@ -412,6 +631,17 @@ router.post('/sessions/:sessionId/messages', authenticate, async (req, res) => {
       }
     }
 
+    // 群聊：禁言成员不可发消息
+    if (chatType === 'group' && sessionGroupId) {
+      const [muteRows] = await pool.execute(
+        `SELECT is_muted FROM group_members WHERE group_id = ? AND user_id = ? LIMIT 1`,
+        [sessionGroupId, req.user.id]
+      );
+      if (muteRows.length && Number(muteRows[0].is_muted) === 1) {
+        return res.status(403).json({ error: '你已被禁言', code: 'GROUP_MUTED' });
+      }
+    }
+
     console.log('📨 [Backend] 最终参数:');
     console.log('📨 [Backend]   - sessionId:', sessionId, typeof sessionId);
     console.log('📨 [Backend]   - sender_id:', req.user.id, typeof req.user.id);
@@ -563,26 +793,34 @@ router.post('/sessions/:sessionId/messages', authenticate, async (req, res) => {
     // 真实聊天：给接收者发 APNs 推送（真机后台/断网时收不到 Socket，靠推送弹窗）
     if (chatType === 'real' && finalReceiverId && message) {
       try {
-        const [rows] = await pool.execute(
-          'SELECT apns_device_token FROM users WHERE id = ?',
-          [finalReceiverId]
-        );
-        const deviceToken = rows[0]?.apns_device_token;
-        const senderName = message.sender_nickname || '有人';
-        const body = formatMessagePushBody(message);
-        const pushResult = await sendMessagePush(deviceToken, {
-          title: senderName,
-          body,
-          sessionId: receiverSessionId,
-          senderId: req.user.id,
-          messageId: receiverMessageId ?? message.id,
-        });
-        if (pushResult.ok) {
-          console.log('📡 [Backend] ✅ 已向接收者发送 APNs 推送');
-        } else if (pushResult.skipped) {
-          console.log('📡 [Backend] 跳过 APNs:', pushResult.reason || '');
+        if (receiverSessionId && await isSessionMuted(finalReceiverId, receiverSessionId)) {
+          console.log('📡 [Backend] 跳过 APNs: 接收方已免打扰');
         } else {
-          console.log('📡 [Backend] APNs 推送失败:', pushResult.error || pushResult.failed);
+          const [rows] = await pool.execute(
+            'SELECT apns_device_token, apns_env, apns_bundle_id FROM users WHERE id = ?',
+            [finalReceiverId]
+          );
+          const deviceToken = rows[0]?.apns_device_token;
+          const senderName = message.sender_nickname || '有人';
+          const body = formatMessagePushBody(message);
+          const pushResult = await sendMessagePush(deviceToken, {
+            title: senderName,
+            body,
+            sessionId: receiverSessionId,
+            senderId: req.user.id,
+            messageId: receiverMessageId ?? message.id,
+            senderAvatar: message.sender_avatar || null,
+            senderName,
+            apnsEnv: rows[0]?.apns_env,
+            bundleId: rows[0]?.apns_bundle_id,
+          });
+          if (pushResult.ok) {
+            console.log('📡 [Backend] ✅ 已向接收者发送 APNs 推送');
+          } else if (pushResult.skipped) {
+            console.log('📡 [Backend] 跳过 APNs:', pushResult.reason || '');
+          } else {
+            console.log('📡 [Backend] APNs 推送失败:', pushResult.error || pushResult.failed);
+          }
         }
       } catch (e) {
         console.warn('📡 [Backend] APNs 推送异常:', e.message);
@@ -597,7 +835,7 @@ router.post('/sessions/:sessionId/messages', authenticate, async (req, res) => {
         const senderName = message.sender_nickname || '有人';
         const msgBody = formatMessagePushBody(message);
         const [members] = await pool.execute(
-          `SELECT gm.user_id, u.apns_device_token
+          `SELECT gm.user_id, u.apns_device_token, u.apns_env, u.apns_bundle_id
            FROM group_members gm
            JOIN users u ON u.id = gm.user_id
            WHERE gm.group_id = ?`,
@@ -611,6 +849,7 @@ router.post('/sessions/:sessionId/messages', authenticate, async (req, res) => {
             [row.user_id, sessionGroupId]
           );
           const memberSessionId = sess?.id ?? sessionId;
+          if (await isSessionMuted(row.user_id, memberSessionId)) continue;
           const pushResult = await sendMessagePush(row.apns_device_token, {
             title: groupName,
             body: `${senderName}: ${msgBody}`,
@@ -618,6 +857,10 @@ router.post('/sessions/:sessionId/messages', authenticate, async (req, res) => {
             senderId: req.user.id,
             messageId: message.id,
             groupId: sessionGroupId,
+            senderAvatar: message.sender_avatar || null,
+            senderName,
+            apnsEnv: row.apns_env,
+            bundleId: row.apns_bundle_id,
           });
           if (pushResult.ok) sent += 1;
         }
@@ -662,7 +905,7 @@ router.get('/sessions/:sessionId/messages', authenticate, async (req, res) => {
 
     // 验证会话属于当前用户或当前用户在该群
     const [sessions] = await pool.execute(
-      `SELECT cs.id FROM chat_sessions cs
+      `SELECT cs.id, cs.chat_type, cs.target_user_id, cs.user_id FROM chat_sessions cs
        LEFT JOIN group_members gm ON cs.group_id = gm.group_id AND gm.user_id = ?
        WHERE cs.id = ? AND (cs.user_id = ? OR (cs.chat_type = 'group' AND gm.user_id = ?))`,
       [req.user.id, sessionId, req.user.id, req.user.id]
@@ -673,6 +916,7 @@ router.get('/sessions/:sessionId/messages', authenticate, async (req, res) => {
       return res.status(404).json({ error: '会话不存在' });
     }
 
+    const sessionRow = sessions[0];
     const offset = (parseInt(page) - 1) * parseInt(limit);
     const limitValue = parseInt(limit);
     const sessionIdInt = parseInt(sessionId);
@@ -704,6 +948,11 @@ router.get('/sessions/:sessionId/messages', authenticate, async (req, res) => {
     const processedMessages = messages.map(msg => {
       msg.is_ai_generated = Boolean(msg.is_ai_generated);
       msg.is_recalled = Boolean(msg.is_recalled);
+      // AI 自动回复的 reply_to 仅服务端幂等用，历史列表也不展示引用块
+      if (msg.is_ai_generated) {
+        msg.reply_to_content = null;
+        msg.reply_to_sender_name = null;
+      }
       return normalizeMessageMedia(req, msg);
     });
 
@@ -734,6 +983,7 @@ router.get('/sessions/:sessionId/messages', authenticate, async (req, res) => {
              last_read_at = NOW()`,
           [req.user.id, sessionIdInt, maxId]
         );
+        await notifyPeerRead(req.user.id, sessionRow, maxId);
       }
       // 单聊兼容：同步更新 receiver_id 侧 is_read
       await pool.execute(
@@ -746,12 +996,15 @@ router.get('/sessions/:sessionId/messages', authenticate, async (req, res) => {
         console.error('📥 [Backend] ⚠️ 标记已读失败:', readError);
       }
     }
+
+    const peerLastRead = await getPeerLastReadMessageId(req.user.id, sessionRow);
     
     console.log('📥 [Backend] ✅ 消息获取成功');
     console.log('📥 [Backend] ==========================================');
 
     res.json({
       messages: processedMessages.reverse(), // 按时间正序
+      peer_last_read_message_id: peerLastRead,
       pagination: {
         page: parseInt(page),
         limit: parseInt(limit),
@@ -855,11 +1108,11 @@ router.post('/sessions/:sessionId/messages/:messageId/recall', authenticate, asy
   }
 });
 
-// 更新会话标题（备注）
+// 更新会话标题 / 置顶 / 免打扰
 router.put('/sessions/:sessionId', authenticate, async (req, res) => {
   try {
     const { sessionId } = req.params;
-    const { title } = req.body;
+    const { title, is_pinned, is_muted } = req.body;
 
     // 验证会话属于当前用户
     const [sessions] = await pool.execute(
@@ -871,11 +1124,32 @@ router.put('/sessions/:sessionId', authenticate, async (req, res) => {
       return res.status(404).json({ error: '会话不存在' });
     }
 
-    // 更新标题
-    await pool.execute(
-      'UPDATE chat_sessions SET title = ? WHERE id = ?',
-      [title || null, sessionId]
-    );
+    if (title !== undefined) {
+      await pool.execute(
+        'UPDATE chat_sessions SET title = ? WHERE id = ?',
+        [title || null, sessionId]
+      );
+    }
+
+    if (is_pinned !== undefined || is_muted !== undefined) {
+      const pinnedVal = is_pinned !== undefined ? parseBool01(is_pinned) : null;
+      const mutedVal = is_muted !== undefined ? parseBool01(is_muted) : null;
+      if (is_pinned !== undefined && pinnedVal === null) {
+        return res.status(400).json({ error: '无效的 is_pinned 值' });
+      }
+      if (is_muted !== undefined && mutedVal === null) {
+        return res.status(400).json({ error: '无效的 is_muted 值' });
+      }
+      await pool.execute(
+        `INSERT INTO session_preferences (user_id, session_id, is_pinned, is_muted, updated_at)
+         VALUES (?, ?, COALESCE(?, 0), COALESCE(?, 0), NOW())
+         ON DUPLICATE KEY UPDATE
+           is_pinned = IF(? IS NULL, is_pinned, VALUES(is_pinned)),
+           is_muted = IF(? IS NULL, is_muted, VALUES(is_muted)),
+           updated_at = NOW()`,
+        [req.user.id, sessionId, pinnedVal, mutedVal, pinnedVal, mutedVal]
+      );
+    }
 
     // 获取更新后的会话
     // 隐私保护：不返回 target_email
@@ -886,19 +1160,77 @@ router.put('/sessions/:sessionId', authenticate, async (req, res) => {
         u1.avatar_url as target_avatar,
         vc.name as virtual_character_name,
         vc.avatar_url as virtual_character_avatar,
+        COALESCE(sp.is_pinned, 0) as is_pinned,
+        COALESCE(sp.is_muted, 0) as is_muted,
         (SELECT content FROM messages 
          WHERE session_id = cs.id 
          ORDER BY created_at DESC LIMIT 1) as last_message
       FROM chat_sessions cs
       LEFT JOIN users u1 ON cs.target_user_id = u1.id
       LEFT JOIN virtual_characters vc ON cs.virtual_character_id = vc.id
+      LEFT JOIN session_preferences sp ON sp.user_id = cs.user_id AND sp.session_id = cs.id
       WHERE cs.id = ?
     `, [sessionId]);
 
-    res.json({ session: updatedSessions[0] });
+    res.json({ session: normalizeSessionRow(updatedSessions[0]) });
   } catch (error) {
-    console.error('更新会话标题错误:', error);
-    res.status(500).json({ error: '更新会话标题失败' });
+    console.error('更新会话错误:', error);
+    res.status(500).json({ error: '更新会话失败' });
+  }
+});
+
+// 显式标记已读
+router.post('/sessions/:sessionId/read', authenticate, async (req, res) => {
+  try {
+    const sessionId = parseInt(req.params.sessionId, 10);
+    const lastReadMessageId = parseInt(req.body?.last_read_message_id, 10);
+    if (!Number.isFinite(sessionId) || !Number.isFinite(lastReadMessageId) || lastReadMessageId < 1) {
+      return res.status(400).json({ error: '无效的参数' });
+    }
+
+    const [sessions] = await pool.execute(
+      `SELECT cs.id, cs.chat_type, cs.target_user_id, cs.user_id FROM chat_sessions cs
+       LEFT JOIN group_members gm ON cs.group_id = gm.group_id AND gm.user_id = ?
+       WHERE cs.id = ? AND (cs.user_id = ? OR (cs.chat_type = 'group' AND gm.user_id = ?))`,
+      [req.user.id, sessionId, req.user.id, req.user.id]
+    );
+    if (!sessions.length) {
+      return res.status(404).json({ error: '会话不存在' });
+    }
+
+    const [msgExists] = await pool.execute(
+      `SELECT id FROM messages WHERE id = ? AND session_id = ? LIMIT 1`,
+      [lastReadMessageId, sessionId]
+    );
+    if (!msgExists.length) {
+      return res.status(400).json({ error: '消息不存在于该会话', code: 'MESSAGE_NOT_IN_SESSION' });
+    }
+
+    await pool.execute(
+      `INSERT INTO session_reads (user_id, session_id, last_read_message_id, last_read_at)
+       VALUES (?, ?, ?, NOW())
+       ON DUPLICATE KEY UPDATE
+         last_read_message_id = GREATEST(last_read_message_id, VALUES(last_read_message_id)),
+         last_read_at = NOW()`,
+      [req.user.id, sessionId, lastReadMessageId]
+    );
+
+    await pool.execute(
+      `UPDATE messages SET is_read = 1
+       WHERE session_id = ? AND receiver_id = ? AND id <= ? AND (is_read = 0 OR is_read IS NULL)`,
+      [sessionId, req.user.id, lastReadMessageId]
+    ).catch(() => {});
+
+    await notifyPeerRead(req.user.id, sessions[0], lastReadMessageId);
+
+    res.json({
+      success: true,
+      last_read_message_id: lastReadMessageId,
+      peer_last_read_message_id: await getPeerLastReadMessageId(req.user.id, sessions[0]),
+    });
+  } catch (error) {
+    console.error('标记已读错误:', error);
+    res.status(500).json({ error: '标记已读失败' });
   }
 });
 
@@ -1002,7 +1334,10 @@ router.post('/groups', authenticate, async (req, res) => {
           group_name: groupTitle,
           session_id: memberSess?.id,
         });
-        const [[urow]] = await pool.execute('SELECT apns_device_token FROM users WHERE id = ?', [uid]);
+        const [[urow]] = await pool.execute(
+          'SELECT apns_device_token, apns_env, apns_bundle_id FROM users WHERE id = ?',
+          [uid]
+        );
         if (urow?.apns_device_token) {
           await sendToDeviceToken(urow.apns_device_token, {
             title: '群聊邀请',
@@ -1013,6 +1348,8 @@ router.post('/groups', authenticate, async (req, res) => {
               groupId,
               session_id: memberSess?.id,
             },
+            apnsEnv: urow.apns_env,
+            bundleId: urow.apns_bundle_id,
           });
         }
       } catch (e) {
@@ -1039,7 +1376,7 @@ router.get('/groups/:groupId', authenticate, async (req, res) => {
   try {
     const groupId = parseInt(req.params.groupId, 10);
     const [members] = await pool.execute(
-      `SELECT gm.user_id, gm.role, u.nickname, u.avatar_url
+      `SELECT gm.user_id, gm.role, gm.is_muted, u.nickname, u.avatar_url
        FROM group_members gm
        JOIN users u ON gm.user_id = u.id
        WHERE gm.group_id = ?
@@ -1054,7 +1391,7 @@ router.get('/groups/:groupId', authenticate, async (req, res) => {
       return res.status(403).json({ error: '您不是该群成员' });
     }
     const [groups] = await pool.execute(
-      'SELECT id, name, avatar_url, created_at FROM `groups` WHERE id = ?',
+      'SELECT id, name, avatar_url, announcement, created_at FROM `groups` WHERE id = ?',
       [groupId]
     );
     res.json({
@@ -1063,12 +1400,111 @@ router.get('/groups/:groupId', authenticate, async (req, res) => {
         user_id: m.user_id,
         role: m.role,
         nickname: m.nickname,
-        avatar_url: m.avatar_url
+        avatar_url: m.avatar_url,
+        is_muted: Boolean(Number(m.is_muted)),
       }))
     });
   } catch (error) {
     console.error('获取群信息错误:', error);
     res.status(500).json({ error: '获取群信息失败' });
+  }
+});
+
+// 更新群信息（群主/管理员）
+router.put('/groups/:groupId', authenticate, async (req, res) => {
+  try {
+    const groupId = parseInt(req.params.groupId, 10);
+    const { name, avatar_url, announcement } = req.body;
+
+    const [myRole] = await pool.execute(
+      'SELECT role FROM group_members WHERE group_id = ? AND user_id = ?',
+      [groupId, req.user.id]
+    );
+    if (myRole.length === 0 || (myRole[0].role !== 'owner' && myRole[0].role !== 'admin')) {
+      return res.status(403).json({ error: '仅群主或管理员可修改群信息', code: 'NO_PERMISSION' });
+    }
+
+    const [groups] = await pool.execute('SELECT id, name, avatar_url, announcement FROM `groups` WHERE id = ?', [groupId]);
+    if (!groups.length) {
+      return res.status(404).json({ error: '群不存在' });
+    }
+
+    const nextName = name !== undefined
+      ? String(name).trim().substring(0, 128)
+      : groups[0].name;
+    if (!nextName) {
+      return res.status(400).json({ error: '群名称不能为空' });
+    }
+    const nextAvatar = avatar_url !== undefined ? (avatar_url || null) : groups[0].avatar_url;
+    const nextAnnouncement = announcement !== undefined
+      ? (announcement == null ? null : String(announcement))
+      : groups[0].announcement;
+    if (nextAnnouncement != null && nextAnnouncement.length > 2000) {
+      return res.status(400).json({ error: '群公告最多 2000 字', code: 'ANNOUNCEMENT_TOO_LONG' });
+    }
+
+    await pool.execute(
+      'UPDATE `groups` SET name = ?, avatar_url = ?, announcement = ? WHERE id = ?',
+      [nextName, nextAvatar, nextAnnouncement, groupId]
+    );
+
+    // 同步各成员会话标题
+    if (name !== undefined) {
+      await pool.execute(
+        `UPDATE chat_sessions SET title = ? WHERE chat_type = 'group' AND group_id = ?`,
+        [nextName, groupId]
+      );
+    }
+
+    const [updated] = await pool.execute(
+      'SELECT id, name, avatar_url, announcement, created_at FROM `groups` WHERE id = ?',
+      [groupId]
+    );
+    res.json({ group: updated[0] });
+  } catch (error) {
+    console.error('更新群信息错误:', error);
+    res.status(500).json({ error: '更新群信息失败' });
+  }
+});
+
+// 禁言/取消禁言群成员（群主/管理员）
+router.post('/groups/:groupId/members/:userId/mute', authenticate, async (req, res) => {
+  try {
+    const groupId = parseInt(req.params.groupId, 10);
+    const targetUserId = parseInt(req.params.userId, 10);
+    const muted = req.body?.muted === true || req.body?.muted === 1 || req.body?.muted === 'true';
+
+    const [myRole] = await pool.execute(
+      'SELECT role FROM group_members WHERE group_id = ? AND user_id = ?',
+      [groupId, req.user.id]
+    );
+    if (myRole.length === 0 || (myRole[0].role !== 'owner' && myRole[0].role !== 'admin')) {
+      return res.status(403).json({ error: '仅群主或管理员可禁言成员', code: 'NO_PERMISSION' });
+    }
+
+    const [targetRole] = await pool.execute(
+      'SELECT role FROM group_members WHERE group_id = ? AND user_id = ?',
+      [groupId, targetUserId]
+    );
+    if (!targetRole.length) {
+      return res.status(404).json({ error: '该用户不在群中' });
+    }
+    if (targetRole[0].role === 'owner') {
+      return res.status(403).json({ error: '不能禁言群主', code: 'CANNOT_MUTE_OWNER' });
+    }
+    if (myRole[0].role === 'admin' && targetRole[0].role === 'admin') {
+      return res.status(403).json({ error: '管理员不能禁言其他管理员', code: 'NO_PERMISSION' });
+    }
+
+    await pool.execute(
+      'UPDATE group_members SET is_muted = ? WHERE group_id = ? AND user_id = ?',
+      [muted ? 1 : 0, groupId, targetUserId]
+    );
+
+    res.json({ success: true, user_id: targetUserId, is_muted: muted });
+  } catch (error) {
+    console.error('禁言成员错误:', error);
+    res.status(500).json({ error: '禁言操作失败' });
   }
 });
 
@@ -1116,7 +1552,10 @@ router.post('/groups/:groupId/members', authenticate, async (req, res) => {
           group_name: groupTitle,
           session_id: memberSessionId,
         });
-        const [[urow]] = await pool.execute('SELECT apns_device_token FROM users WHERE id = ?', [uid]);
+        const [[urow]] = await pool.execute(
+          'SELECT apns_device_token, apns_env, apns_bundle_id FROM users WHERE id = ?',
+          [uid]
+        );
         if (urow?.apns_device_token) {
           await sendToDeviceToken(urow.apns_device_token, {
             title: '群聊邀请',
@@ -1127,6 +1566,8 @@ router.post('/groups/:groupId/members', authenticate, async (req, res) => {
               groupId,
               session_id: memberSessionId,
             },
+            apnsEnv: urow.apns_env,
+            bundleId: urow.apns_bundle_id,
           });
         }
       } catch (e) {

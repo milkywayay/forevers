@@ -2,12 +2,17 @@ package com.ailovers.android.data.socket
 
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
+import com.ailovers.android.AILoversApp
 import com.ailovers.android.data.api.ApiConfig
 import com.ailovers.android.data.model.AppNotification
 import com.ailovers.android.data.model.Message
 import com.ailovers.android.utils.Constants
 import io.socket.client.IO
+import io.socket.client.Manager
 import io.socket.client.Socket
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import org.json.JSONObject
 import timber.log.Timber
 import java.net.URISyntaxException
@@ -29,6 +34,9 @@ class SocketManager private constructor() {
     private val _receivedMessage = MutableLiveData<Message?>()
     val receivedMessage: LiveData<Message?> = _receivedMessage
 
+    private val _messageFlow = MutableSharedFlow<Message>(extraBufferCapacity = 32)
+    val messageFlow: SharedFlow<Message> = _messageFlow.asSharedFlow()
+
     private val _receivedNotification = MutableLiveData<AppNotification?>()
     val receivedNotification: LiveData<AppNotification?> = _receivedNotification
 
@@ -37,6 +45,8 @@ class SocketManager private constructor() {
 
     private val _typingStatus = MutableLiveData<Triple<Int, String?, Boolean>>()
     val typingStatus: LiveData<Triple<Int, String?, Boolean>> = _typingStatus
+
+    private fun socketBaseUrl(): String = ApiConfig.getCurrentSocketURL(AILoversApp.instance)
 
     fun init() {
         try {
@@ -47,9 +57,9 @@ class SocketManager private constructor() {
                 reconnectionDelay = 1000
                 timeout = 10000
             }
-            socket = IO.socket(ApiConfig.SOCKET_URL, options)
+            socket = IO.socket(socketBaseUrl(), options)
             setupSocketListeners()
-            Timber.d("Socket初始化成功")
+            Timber.d("Socket初始化成功 url=%s", socketBaseUrl())
         } catch (e: URISyntaxException) {
             Timber.e(e, "Socket初始化失败")
             _connectionError.postValue("Socket初始化失败: ${e.message}")
@@ -57,19 +67,26 @@ class SocketManager private constructor() {
     }
 
     fun connect(token: String) {
-        socket?.let { socket ->
-            if (!socket.connected()) {
-                socket.io().opts.extraHeaders = mapOf(
-                    "Authorization" to listOf("Bearer $token")
-                )
-                socket.io().opts.auth = mapOf("token" to token)
-                socket.connect()
-                Timber.d("开始连接Socket")
-            } else {
-                _isConnected.postValue(true)
+        try {
+            socket?.off()
+            socket?.disconnect()
+            val options = IO.Options().apply {
+                forceNew = true
+                reconnection = true
+                reconnectionAttempts = 10
+                reconnectionDelay = 1000
+                timeout = 10000
+                extraHeaders = mapOf("Authorization" to listOf("Bearer $token"))
+                auth = mapOf("token" to token)
             }
-        } ?: run {
-            _connectionError.postValue("Socket未初始化")
+            val url = socketBaseUrl()
+            socket = IO.socket(url, options)
+            setupSocketListeners()
+            socket?.connect()
+            Timber.d("开始连接Socket url=%s", url)
+        } catch (e: URISyntaxException) {
+            Timber.e(e, "Socket连接失败")
+            _connectionError.postValue("Socket连接失败: ${e.message}")
         }
     }
 
@@ -140,7 +157,7 @@ class SocketManager private constructor() {
                 _connectionError.postValue("连接错误: $error")
             }
 
-            socket.on(Socket.EVENT_RECONNECT) {
+            socket.on(Manager.EVENT_RECONNECT) {
                 Timber.d("Socket重连成功")
                 _isConnected.postValue(true)
                 _connectionError.postValue(null)
@@ -154,6 +171,7 @@ class SocketManager private constructor() {
                         Timber.d("收到消息: $jsonObject")
                         parseMessage(jsonObject)?.let { msg ->
                             _receivedMessage.postValue(msg)
+                            _messageFlow.tryEmit(msg)
                         }
                     }
                 } catch (e: Exception) {

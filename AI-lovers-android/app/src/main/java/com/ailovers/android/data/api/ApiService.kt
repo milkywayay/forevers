@@ -30,6 +30,12 @@ interface ApiService {
     
     @POST(ApiConfig.Endpoints.VERIFY_CODE)
     suspend fun verifyCode(@Body verifyCodeRequest: VerifyCodeRequest): Response<VerifyCodeResponse>
+
+    @POST(ApiConfig.Endpoints.SEND_CODE)
+    suspend fun sendVerificationCode(@Body body: SendCodeRequest): Response<SendCodeResponse>
+
+    @POST(ApiConfig.Endpoints.FORGOT_PASSWORD_SEND_CODE)
+    suspend fun sendForgotPasswordCode(@Body body: Map<String, String>): Response<SendCodeResponse>
     
     // 用户相关 -------------------------------------------------------------------------
     
@@ -66,6 +72,9 @@ interface ApiService {
     
     @POST(ApiConfig.Endpoints.CHAT_MESSAGES)
     suspend fun sendMessage(@Body sendMessageRequest: SendMessageRequest): Response<MessageResponse>
+
+    @POST(ApiConfig.Endpoints.AI_GENERATE_REPLY)
+    suspend fun generateAIReply(@Body request: GenerateAIReplyRequest): Response<MessageResponse>
     
     @Multipart
     @POST(ApiConfig.Endpoints.UPLOAD_IMAGE)
@@ -171,6 +180,15 @@ interface ApiService {
 
     @POST(ApiConfig.Endpoints.AI_CREDITS_ADD)
     suspend fun addAICredits(@Body body: Map<String, Int>): Response<AICreditsResponse>
+
+    @GET(ApiConfig.Endpoints.PAYMENT_PRODUCTS)
+    suspend fun getPaymentProducts(): Response<PaymentProductsResponse>
+
+    @POST(ApiConfig.Endpoints.PAYMENT_CREATE)
+    suspend fun createPaymentOrder(@Body body: CreatePaymentRequest): Response<CreatePaymentResponse>
+
+    @GET(ApiConfig.Endpoints.PAYMENT_ORDER)
+    suspend fun getPaymentOrder(@Path("orderNo") orderNo: String): Response<PaymentOrderStatusResponse>
     
     // 好友相关 -------------------------------------------------------------------------
     
@@ -181,7 +199,7 @@ interface ApiService {
     suspend fun getFriendRequests(): Response<FriendRequestsResponse>
     
     @POST(ApiConfig.Endpoints.SEND_FRIEND_REQUEST)
-    suspend fun sendFriendRequest(@Body friendRequest: FriendRequest): Response<BaseResponse>
+    suspend fun sendFriendRequest(@Body friendRequest: FriendRequestBody): Response<BaseResponse>
     
     @POST(ApiConfig.Endpoints.ACCEPT_FRIEND_REQUEST)
     suspend fun acceptFriendRequest(@Path("friendId") friendId: Int): Response<BaseResponse>

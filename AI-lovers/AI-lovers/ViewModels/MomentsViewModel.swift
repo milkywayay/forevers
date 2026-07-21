@@ -12,10 +12,12 @@ class MomentsViewModel: ObservableObject {
     @Published private(set) var loadingLikeMomentIds: Set<Int> = []
     @Published var deletedFriends: [Friendship] = []
     @Published var isLoading = false
+    @Published var isPosting = false
     @Published var isLoadingMore = false
     @Published var errorMessage: String?
     @Published var currentPage = 1
     @Published var totalPages = 1
+    @Published var totalItems = 0
     @Published var hasMorePages = true
     @Published private(set) var replyingToCommentByMoment: [Int: MomentComment] = [:]
     
@@ -47,205 +49,271 @@ class MomentsViewModel: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
 
     private var listSource: MomentsListSource = .user(userId: -1) // 默认：feed
-    
+    private(set) var listQuery = MomentsListQuery()
+    private var loadGeneration = 0
+
     private static let momentsFeedCacheKey = "moments_feed"
-    
+
     func loadMoments() async {
         listSource = .user(userId: -1)
+        listQuery = MomentsListQuery()
         errorMessage = nil
         currentPage = 1
-        
+
         if let cached = LocalDataCache.shared.load(MomentsResponse.self, forKey: Self.momentsFeedCacheKey) {
             moments = cached.moments
             currentPage = cached.pagination.page
             totalPages = cached.pagination.totalPages
             hasMorePages = currentPage < totalPages
         }
-        
+
         isLoading = true
+        let generation = bumpLoadGeneration()
         do {
-            let response = try await apiService.getMomentsAsync(page: 1)
+            let response = try await apiService.getMomentsAsync(page: 1, query: listQuery)
+            guard generation == loadGeneration else { return }
             LocalDataCache.shared.save(response, forKey: Self.momentsFeedCacheKey)
             moments = response.moments
             currentPage = response.pagination.page
             totalPages = response.pagination.totalPages
+            totalItems = response.pagination.total
             hasMorePages = currentPage < totalPages
         } catch {
+            guard generation == loadGeneration else { return }
             errorMessage = L10n.err("加载失败：", "Failed to load: ", error: error)
             print("❌ [Moments] 加载失败: \(error)")
         }
-        isLoading = false
+        if generation == loadGeneration {
+            isLoading = false
+        }
     }
 
     func setListSource(_ source: MomentsListSource) {
         listSource = source
     }
 
+    func setListQuery(_ query: MomentsListQuery) {
+        listQuery = query
+    }
+
+    func applyFilters(
+        visibility: MomentVisibilityFilter? = nil,
+        contentType: MomentContentTypeFilter? = nil
+    ) async {
+        if let visibility {
+            listQuery.visibility = visibility
+        }
+        if let contentType {
+            listQuery.contentType = contentType
+        }
+        await loadMomentsForCurrentSource()
+    }
+
     func loadMomentsForCurrentSource() async {
         isLoading = true
         errorMessage = nil
         currentPage = 1
+        let generation = bumpLoadGeneration()
 
         do {
             let resp = try await loadBySource(page: 1)
+            guard generation == loadGeneration else { return }
             moments = resp.moments
             currentPage = resp.pagination.page
             totalPages = resp.pagination.totalPages
+            totalItems = resp.pagination.total
             hasMorePages = currentPage < totalPages
         } catch {
+            guard generation == loadGeneration else { return }
             errorMessage = L10n.err("加载失败：", "Failed to load: ", error: error)
         }
 
-        isLoading = false
+        if generation == loadGeneration {
+            isLoading = false
+        }
     }
-    
+
     func loadMoreMoments() async {
         guard hasMorePages && !isLoadingMore else { return }
-        
+
         isLoadingMore = true
         let nextPage = currentPage + 1
-        
+        let generation = loadGeneration
+
         do {
-            let response: MomentsResponse
-            if case .user(let uid) = listSource, uid == -1 {
-                // feed
-                response = try await apiService.getMomentsAsync(page: nextPage)
-            } else {
-                response = try await loadBySource(page: nextPage)
-            }
-            moments.append(contentsOf: response.moments)
+            let response = try await loadBySource(page: nextPage)
+            guard generation == loadGeneration else { return }
+            let existingIds = Set(moments.map { $0.id })
+            let newItems = response.moments.filter { !existingIds.contains($0.id) }
+            moments.append(contentsOf: newItems)
             currentPage = response.pagination.page
             totalPages = response.pagination.totalPages
+            totalItems = response.pagination.total
             hasMorePages = currentPage < totalPages
         } catch {
+            guard generation == loadGeneration else { return }
             errorMessage = L10n.err("加载更多失败：", "Failed to load more: ", error: error)
             print("❌ [Moments] 加载更多失败: \(error)")
         }
-        
-        isLoadingMore = false
+
+        if generation == loadGeneration {
+            isLoadingMore = false
+        }
+    }
+
+    private func bumpLoadGeneration() -> Int {
+        loadGeneration += 1
+        return loadGeneration
     }
 
     private func loadBySource(page: Int) async throws -> MomentsResponse {
         switch listSource {
         case .mine:
-            return try await apiService.getMyMomentsAsync(page: page)
+            return try await apiService.getMyMomentsAsync(page: page, query: listQuery)
         case .myLikes:
-            return try await apiService.getMyLikedMomentsAsync(page: page)
+            // 点赞/评论不做隐私筛选，只传 content_type
+            var q = listQuery
+            q.visibility = .all
+            return try await apiService.getMyLikedMomentsAsync(page: page, query: q)
         case .myComments:
-            return try await apiService.getMyCommentedMomentsAsync(page: page)
+            var q = listQuery
+            q.visibility = .all
+            return try await apiService.getMyCommentedMomentsAsync(page: page, query: q)
         case .user(let userId):
             if userId == -1 {
-                return try await apiService.getMomentsAsync(page: page)
+                var q = listQuery
+                q.visibility = .all
+                return try await apiService.getMomentsAsync(page: page, query: q)
             }
-            return try await apiService.getUserMomentsAsync(userId: userId, page: page)
+            var q = listQuery
+            q.visibility = .all
+            return try await apiService.getUserMomentsAsync(userId: userId, page: page, query: q)
         }
     }
-    
-    func postMoment(content: String?, images: [UIImage], video: URL?, location: String?) {
-        isLoading = true
-        errorMessage = nil
-        
-        // 先上传视频
-        if let video = video {
-            Task {
-                do {
-                    let uploadResponse = try await apiService.uploadVideoAsync(fileURL: video)
-                    
-                    // 生成视频缩略图
-                    var thumbnailUrl: String? = nil
-                    if let thumbnail = generateThumbnail(from: video) {
-                        if let thumbnailData = thumbnail.jpegData(compressionQuality: 0.7) {
-                            let thumbnailResponse = try await apiService.uploadImageAsync(imageData: thumbnailData)
-                            thumbnailUrl = thumbnailResponse.url
-                        }
-                    }
-                    
-                    try await apiService.createMomentAsync(
-                        content: content,
-                        images: nil,
-                        videoUrl: uploadResponse.url,
-                        videoThumbnail: thumbnailUrl,
-                        location: location
-                    )
-                    
-                    await loadMoments()
-                } catch {
-                    errorMessage = L10n.err("视频上传失败：", "Video upload failed: ", error: error)
-                    print("❌ [Moments] 视频上传失败: \(error)")
-                }
-                
-                isLoading = false
-            }
-            return
-        }
 
-        // 先上传图片
-        if !images.isEmpty {
-            Task {
-                do {
-                    var uploadedUrls: [String] = []
-                    
-                    for image in images {
-                        if let imageData = image.jpegData(compressionQuality: 0.8) {
-                            let response = try await apiService.uploadImageAsync(imageData: imageData)
-                            uploadedUrls.append(response.url)
-                        }
-                    }
-                    
-                    try await apiService.createMomentAsync(
-                        content: content,
-                        images: uploadedUrls,
-                        videoUrl: nil,
-                        videoThumbnail: nil,
-                        location: location
-                    )
-                    
-                    await loadMoments()
-                } catch {
-                    errorMessage = L10n.err("图片上传失败：", "Image upload failed: ", error: error)
-                    print("❌ [Moments] 图片上传失败: \(error)")
+    /// 发布动态；返回是否成功（上传+发帖全部完成后才 true）
+    @discardableResult
+    func postMoment(
+        content: String?,
+        images: [UIImage],
+        gifDataList: [Data] = [],
+        video: URL?,
+        location: String?,
+        visibility: MomentVisibility = .friends,
+        exceptedUserIds: [Int] = []
+    ) async -> Bool {
+        isPosting = true
+        errorMessage = nil
+        defer { isPosting = false }
+
+        do {
+            var videoUrl: String?
+            var thumbnailUrl: String?
+
+            if let video = video {
+                let uploadResponse = try await apiService.uploadVideoAsync(fileURL: video)
+                videoUrl = uploadResponse.url
+                if let thumbnail = generateThumbnail(from: video),
+                   let thumbnailData = thumbnail.jpegData(compressionQuality: 0.7) {
+                    let thumbnailResponse = try await apiService.uploadImageAsync(imageData: thumbnailData)
+                    thumbnailUrl = thumbnailResponse.url
                 }
-                
-                isLoading = false
             }
-        } else {
-            Task {
-                do {
-                    try await apiService.createMomentAsync(
-                        content: content,
-                        images: nil,
-                        videoUrl: nil,
-                        videoThumbnail: nil,
-                        location: location
-                    )
-                    
-                    await loadMoments()
-                } catch {
-                    errorMessage = L10n.err("发布失败：", "Post failed: ", error: error)
-                    print("❌ [Moments] 发布失败: \(error)")
+
+            var uploadedUrls: [String] = []
+            for image in images {
+                guard let imageData = image.jpegData(compressionQuality: 0.8) else {
+                    errorMessage = L10n.raw("有图片无法处理，请换一张再试", "Couldn't process an image. Try another.", lang: L10n.lang)
+                    return false
                 }
-                
-                isLoading = false
+                let response = try await apiService.uploadImageAsync(imageData: imageData)
+                uploadedUrls.append(response.url)
             }
+            for (index, gifData) in gifDataList.enumerated() {
+                let response = try await apiService.uploadImageAsync(
+                    imageData: gifData,
+                    mimeType: "image/gif",
+                    filename: "moment_\(index).gif"
+                )
+                uploadedUrls.append(response.url)
+            }
+
+            guard videoUrl != nil || !uploadedUrls.isEmpty || !(content ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                errorMessage = L10n.raw("请添加文字或媒体", "Add text or media", lang: L10n.lang)
+                return false
+            }
+
+            if visibility == .friendsExcept && exceptedUserIds.isEmpty {
+                errorMessage = L10n.raw("请至少选择一位不给看的好友", "Select at least one friend to hide from", lang: L10n.lang)
+                return false
+            }
+
+            _ = try await apiService.createMomentAsync(
+                content: content,
+                images: uploadedUrls.isEmpty ? nil : uploadedUrls,
+                videoUrl: videoUrl,
+                videoThumbnail: thumbnailUrl,
+                location: location,
+                visibility: visibility,
+                exceptedUserIds: exceptedUserIds
+            )
+
+            await loadMomentsForCurrentSource()
+            // 刷新失败不覆盖「发布成功」；清掉可能被 load 写入的加载错误
+            errorMessage = nil
+            return true
+        } catch {
+            errorMessage = L10n.err("发布失败：", "Post failed: ", error: error)
+            print("❌ [Moments] 发布失败: \(error)")
+            return false
         }
     }
-    
+
+    @discardableResult
+    func updateMomentPrivacy(
+        momentId: Int,
+        visibility: MomentVisibility,
+        exceptedUserIds: [Int] = []
+    ) async -> Bool {
+        do {
+            let response = try await apiService.updateMomentPrivacyAsync(
+                momentId: momentId,
+                visibility: visibility,
+                exceptedUserIds: exceptedUserIds
+            )
+            if let index = moments.firstIndex(where: { $0.id == momentId }) {
+                // 若当前列表是「作品」按隐私筛选，改后不再匹配则移除
+                if case .mine = listSource,
+                   listQuery.visibility != .all,
+                   listQuery.visibility.apiValue != visibility.rawValue {
+                    moments.remove(at: index)
+                } else {
+                    moments[index] = response.moment
+                }
+            }
+            return true
+        } catch {
+            errorMessage = L10n.err("更新隐私失败：", "Failed to update privacy: ", error: error)
+            print("❌ [Moments] 更新隐私失败: \(error)")
+            return false
+        }
+    }
+
     func toggleLike(momentId: Int) async {
         do {
             let response = try await apiService.likeMomentAsync(momentId: momentId)
-            
-            // 更新本地状态
+
+            // 以服务端返回的 liked 状态为准，避免连点竞态
             if let index = moments.firstIndex(where: { $0.id == momentId }) {
                 var moment = moments[index]
                 let wasLiked = moment.is_liked == true
-                moment.is_liked = !wasLiked
-                
-                if wasLiked {
-                    moment.like_count = (moment.like_count ?? 1) - 1
-                } else {
-                    moment.like_count = (moment.like_count ?? 0) + 1
+                moment.is_liked = response.liked
+
+                if wasLiked != response.liked {
+                    let delta = response.liked ? 1 : -1
+                    moment.like_count = max(0, (moment.like_count ?? 0) + delta)
                 }
-                
+
                 moments[index] = moment
             }
         } catch {
@@ -284,7 +352,8 @@ class MomentsViewModel: ObservableObject {
         loadingCommentMomentIds.remove(momentId)
     }
     
-    func postComment(momentId: Int, content: String, replyToCommentId: Int? = nil) async {
+    @discardableResult
+    func postComment(momentId: Int, content: String, replyToCommentId: Int? = nil) async -> Bool {
         do {
             let response = try await apiService.commentMomentAsync(
                 momentId: momentId, 
@@ -303,9 +372,11 @@ class MomentsViewModel: ObservableObject {
             }
             
             replyingToCommentByMoment[momentId] = nil
+            return true
         } catch {
             errorMessage = L10n.err("评论失败：", "Comment failed: ", error: error)
             print("❌ [Moments] 评论失败: \(error)")
+            return false
         }
     }
     
@@ -341,16 +412,20 @@ class MomentsViewModel: ObservableObject {
         }
     }
     
-    func deleteMoment(momentId: Int) async {
+    @discardableResult
+    func deleteMoment(momentId: Int) async -> Bool {
         do {
             try await apiService.deleteMomentAsync(momentId: momentId)
-            
+
             moments.removeAll(where: { $0.id == momentId })
             commentsByMoment.removeValue(forKey: momentId)
             likesByMoment.removeValue(forKey: momentId)
+            if totalItems > 0 { totalItems -= 1 }
+            return true
         } catch {
             errorMessage = L10n.err("删除失败：", "Delete failed: ", error: error)
             print("❌ [Moments] 删除失败: \(error)")
+            return false
         }
     }
     

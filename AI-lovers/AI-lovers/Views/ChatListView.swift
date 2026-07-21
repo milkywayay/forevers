@@ -4,6 +4,8 @@ import Combine
 struct ChatListView: View {
     @EnvironmentObject var authViewModel: AuthViewModel
     @EnvironmentObject var languageSettings: AppLanguageSettings
+    @Binding var hideTabBar: Bool
+    var isTabActive: Bool
     @StateObject private var viewModel = ChatListViewModel()
     @State private var showNewChat = false
     @State private var searchText = ""
@@ -13,6 +15,14 @@ struct ChatListView: View {
 
     private var themeColor: Color {
         Color(hex: authViewModel.currentUser?.theme_color ?? "#07C160")
+    }
+
+    init(
+        hideTabBar: Binding<Bool> = .constant(false),
+        isTabActive: Bool = true
+    ) {
+        self._hideTabBar = hideTabBar
+        self.isTabActive = isTabActive
     }
     
     /// 根据搜索框过滤，并按置顶优先、时间排序
@@ -46,68 +56,62 @@ struct ChatListView: View {
                     EmptyChatView(themeColor: themeColor, onStartNewChat: { showNewChat = true })
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    List {
-                        // 顶部搜索栏（大圆角）
-                        HStack(spacing: AppTheme.spacingXS) {
-                            Image(systemName: "magnifyingglass")
-                                .foregroundColor(AppTheme.tertiaryText)
-                                .font(.system(size: 16))
-                            TextField(L10n.raw("搜索", "Search", lang: languageSettings.current), text: $searchText)
-                                .font(AppTheme.Typography.callout)
-                        }
-                        .padding(.vertical, 12)
-                        .padding(.horizontal, AppTheme.spacingS)
-                        .listRowInsets(EdgeInsets(top: AppTheme.spacingS, leading: AppTheme.padding, bottom: AppTheme.spacingS, trailing: AppTheme.padding))
-                        .listRowBackground(AppTheme.tertiaryBackground)
-                        .listRowSeparator(.hidden)
-                        
-                        ForEach(filteredSessions) { session in
-                            Button {
-                                path.append(session)
-                            } label: {
-                                ChatSessionRow(
-                                    session: session,
-                                    themeColor: themeColor,
-                                    isPinned: viewModel.isPinned(session.id),
-                                    isMuted: viewModel.isMuted(session.id)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .listRowBackground(AppTheme.cardBackground)
-                            .listRowInsets(EdgeInsets(top: 6, leading: AppTheme.padding, bottom: 6, trailing: AppTheme.padding))
-                            .listRowSeparator(.visible)
-                            .contextMenu {
+                    VStack(spacing: 0) {
+                        chatSearchBar
+                            .padding(.horizontal, AppTheme.spacingS)
+                            .padding(.top, AppTheme.spacingXS)
+                            .padding(.bottom, 10)
+
+                        List {
+                            ForEach(filteredSessions) { session in
                                 Button {
-                                    viewModel.togglePin(sessionId: session.id)
+                                    path.append(session)
                                 } label: {
-                                    Label(
-                                        viewModel.isPinned(session.id)
-                                            ? L10n.raw("取消置顶", "Unpin", lang: languageSettings.current)
-                                            : L10n.raw("置顶", "Pin", lang: languageSettings.current),
-                                        systemImage: viewModel.isPinned(session.id) ? "pin.slash" : "pin"
+                                    ChatSessionRow(
+                                        session: session,
+                                        themeColor: themeColor,
+                                        isPinned: viewModel.isPinned(session.id),
+                                        isMuted: viewModel.isMuted(session.id)
                                     )
                                 }
-                                Button {
-                                    viewModel.toggleMute(sessionId: session.id)
-                                } label: {
-                                    Label(
-                                        viewModel.isMuted(session.id)
-                                            ? L10n.raw("取消免打扰", "Unmute", lang: languageSettings.current)
-                                            : L10n.raw("免打扰", "Mute", lang: languageSettings.current),
-                                        systemImage: viewModel.isMuted(session.id) ? "bell.fill" : "bell.slash"
-                                    )
+                                .buttonStyle(.plain)
+                                .listRowBackground(AppTheme.cardBackground)
+                                .listRowInsets(EdgeInsets(top: 6, leading: AppTheme.padding, bottom: 6, trailing: AppTheme.padding))
+                                .listRowSeparator(.visible)
+                                .contextMenu {
+                                    Button {
+                                        viewModel.togglePin(sessionId: session.id)
+                                    } label: {
+                                        Label(
+                                            viewModel.isPinned(session.id)
+                                                ? L10n.raw("取消置顶", "Unpin", lang: languageSettings.current)
+                                                : L10n.raw("置顶", "Pin", lang: languageSettings.current),
+                                            systemImage: viewModel.isPinned(session.id) ? "pin.slash" : "pin"
+                                        )
+                                    }
+                                    Button {
+                                        viewModel.toggleMute(sessionId: session.id)
+                                    } label: {
+                                        Label(
+                                            viewModel.isMuted(session.id)
+                                                ? L10n.raw("取消免打扰", "Unmute", lang: languageSettings.current)
+                                                : L10n.raw("免打扰", "Mute", lang: languageSettings.current),
+                                            systemImage: viewModel.isMuted(session.id) ? "bell.fill" : "bell.slash"
+                                        )
+                                    }
                                 }
+                                .id("\(session.id)-\(session.unread_count ?? 0)-\(session.last_message ?? "")-\(session.last_message_at ?? "")-\(viewModel.isPinned(session.id))-\(viewModel.isMuted(session.id))")
                             }
-                            .id("\(session.id)-\(session.unread_count ?? 0)-\(session.last_message ?? "")-\(session.last_message_at ?? "")-\(viewModel.isPinned(session.id))-\(viewModel.isMuted(session.id))")
+                            .onDelete(perform: deleteSessions)
                         }
-                        .onDelete(perform: deleteSessions)
+                        .listStyle(.plain)
+                        .scrollContentBackground(.hidden)
+                        .background(AppTheme.cardBackground)
+                        .refreshable {
+                            await viewModel.loadSessions()
+                        }
                     }
-                    .listStyle(PlainListStyle())
-                    .scrollContentBackground(.hidden)
                     .background(AppTheme.background)
-                    .refreshable {
-                        await viewModel.loadSessions()
-                    }
                 }
             }
             .background(AppTheme.background)
@@ -117,13 +121,32 @@ struct ChatListView: View {
                 ChatDetailView(session: session)
                     .environmentObject(authViewModel)
                     .environmentObject(languageSettings)
+                    .hidesMainTabBar()
             }
+            .syncTabBarVisibility(
+                hideTabBar: $hideTabBar,
+                isActive: isTabActive,
+                isPushed: !path.isEmpty || showNewChat
+            )
             .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    NavigationLink {
+                        LiveFeedView()
+                            .environmentObject(authViewModel)
+                            .environmentObject(languageSettings)
+                    } label: {
+                        Image(systemName: "video.badge.waveform")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundColor(themeColor)
+                            .frame(width: 28, height: 28, alignment: .center)
+                            .contentShape(Rectangle())
+                    }
                     Button(action: { showNewChat = true }) {
                         Image(systemName: "square.and.pencil")
-                            .font(.system(size: 18, weight: .medium))
+                            .font(.system(size: 17, weight: .semibold))
                             .foregroundColor(themeColor)
+                            .frame(width: 28, height: 28, alignment: .center)
+                            .contentShape(Rectangle())
                     }
                 }
             }
@@ -139,6 +162,7 @@ struct ChatListView: View {
             .onAppear {
                 Task {
                     await viewModel.loadSessions()
+                    await openPendingDeepLinkIfNeeded()
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("AppDidBecomeActive"))) { _ in
@@ -207,6 +231,8 @@ struct ChatListView: View {
                     messageContent = L10n.mediaPlaceholder("file")
                 case .location:
                     messageContent = L10n.mediaPlaceholder("location")
+                case .sticker:
+                    messageContent = L10n.mediaPlaceholder("sticker")
                 }
                 
                 // 判断是否需要增加未读数量
@@ -259,6 +285,18 @@ struct ChatListView: View {
                     }
                 }
             }
+            .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("OpenSessionFromPush"))) { notification in
+                if let sessionId = notification.userInfo?["sessionId"] as? Int {
+                    let chatType = notification.userInfo?["chatType"] as? String
+                        ?? notification.userInfo?["chat_type"] as? String
+                    PendingDeepLinkStore.store(sessionId: sessionId, chatType: chatType)
+                    // AI sessions live on another tab — skip if known AI type.
+                    if PendingDeepLinkStore.isAIChatType { return }
+                    Task { await openPendingDeepLinkIfNeeded() }
+                } else {
+                    Task { await openPendingDeepLinkIfNeeded() }
+                }
+            }
             .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("ReplyToMessage"))) { notification in
                 if let sessionId = notification.userInfo?["sessionId"] as? Int {
                     pendingSessionId = sessionId
@@ -273,6 +311,45 @@ struct ChatListView: View {
             }
         }
     }
+
+    private var chatSearchBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(AppTheme.secondaryText)
+
+            TextField(
+                L10n.raw("搜索会话", "Search chats", lang: languageSettings.current),
+                text: $searchText
+            )
+            .font(AppTheme.Typography.callout)
+            .foregroundStyle(AppTheme.primaryText)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(AppTheme.tertiaryText)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.raw("清除搜索", "Clear search", lang: languageSettings.current))
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 42)
+        .background(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(Color(.secondarySystemGroupedBackground))
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .stroke(Color(.separator).opacity(0.28), lineWidth: 0.5)
+        }
+    }
     
     private func deleteSessions(at offsets: IndexSet) {
         for index in offsets {
@@ -282,6 +359,24 @@ struct ChatListView: View {
             }
         }
     }
+
+    /// Consume pending push deep link for real/group chats.
+    @MainActor
+    private func openPendingDeepLinkIfNeeded() async {
+        guard let pendingId = PendingDeepLinkStore.pendingSessionId else { return }
+        if PendingDeepLinkStore.isAIChatType { return }
+        await viewModel.loadSessions()
+        if let session = viewModel.sessions.first(where: { $0.id == pendingId }) {
+            if !path.contains(where: { $0.id == pendingId }) {
+                path.append(session)
+            }
+            PendingDeepLinkStore.clear()
+            pendingSessionId = nil
+        } else {
+            // Keep pending for a later refresh; also try local pendingSessionId path.
+            pendingSessionId = pendingId
+        }
+    }
 }
 
 struct ChatSessionRow: View {
@@ -289,6 +384,8 @@ struct ChatSessionRow: View {
     let themeColor: Color
     var isPinned: Bool = false
     var isMuted: Bool = false
+    /// AI 列表可隐藏类型标签，视觉上更接近好友聊天
+    var showTypeBadge: Bool = true
     @EnvironmentObject var languageSettings: AppLanguageSettings
     
     var body: some View {
@@ -300,26 +397,28 @@ struct ChatSessionRow: View {
                     .foregroundColor(themeColor)
             }
             
-            // 头像（微信/QQ 风格圆角）
-            ZStack {
-                if let avatar = session.displayAvatar, !avatar.isEmpty, let url = URL(string: avatar) {
-                    SecureAsyncImage(url: url) { image in
-                        image
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                    } placeholder: {
+            // 头像（微信/QQ 风格圆角，可点预览）
+            PreviewableAvatar(urlString: session.displayAvatar, activation: .longPress) {
+                ZStack {
+                    if let avatar = session.displayAvatar, !avatar.isEmpty, let url = URL(string: avatar) {
+                        SecureAsyncImage(url: url) { image in
+                            image
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                        } placeholder: {
+                            defaultAvatar
+                        }
+                    } else {
                         defaultAvatar
                     }
-                } else {
-                    defaultAvatar
                 }
+                .frame(width: 54, height: 54)
+                .clipShape(RoundedRectangle(cornerRadius: AppTheme.cornerRadiusL, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: AppTheme.cornerRadiusL, style: .continuous)
+                        .stroke(Color(.separator).opacity(0.25), lineWidth: 0.5)
+                )
             }
-            .frame(width: 54, height: 54)
-            .clipShape(RoundedRectangle(cornerRadius: AppTheme.cornerRadiusL, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: AppTheme.cornerRadiusL, style: .continuous)
-                    .stroke(Color(.separator).opacity(0.25), lineWidth: 0.5)
-            )
             
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
@@ -327,7 +426,7 @@ struct ChatSessionRow: View {
                         .font(AppTheme.Typography.headline)
                         .foregroundColor(AppTheme.primaryText)
 
-                    if let icon = session.typeBadgeIcon, let label = session.typeBadgeLabel {
+                    if showTypeBadge, let icon = session.typeBadgeIcon, let label = session.typeBadgeLabel {
                         HStack(spacing: 3) {
                             Image(systemName: icon)
                                 .font(.system(size: 10, weight: .semibold))
@@ -403,22 +502,10 @@ struct ChatSessionRow: View {
     }
     
     private func formatTime(_ timeString: String) -> String {
-        let formatter = ISO8601DateFormatter()
-        if let date = formatter.date(from: timeString) {
-            let calendar = Calendar.current
-            if calendar.isDateInToday(date) {
-                let timeFormatter = DateFormatter()
-                timeFormatter.dateFormat = "HH:mm"
-                return timeFormatter.string(from: date)
-            } else if calendar.isDateInYesterday(date) {
-                return L10n.raw("昨天", "Yesterday", lang: languageSettings.current)
-            } else {
-                let dateFormatter = DateFormatter()
-                dateFormatter.dateFormat = "MM/dd"
-                return dateFormatter.string(from: date)
-            }
-        }
-        return ""
+        DateParsing.chatListTimeLabel(
+            from: timeString,
+            langIsEnglish: L10n.effectiveLanguage(from: languageSettings.current) == .en
+        )
     }
 }
 
@@ -426,6 +513,9 @@ struct EmptyChatView: View {
     @EnvironmentObject var languageSettings: AppLanguageSettings
     var themeColor: Color = AppTheme.accentGreen
     var onStartNewChat: (() -> Void)? = nil
+    var title: String? = nil
+    var subtitle: String? = nil
+    var actionTitle: String? = nil
     
     var body: some View {
         VStack(spacing: AppTheme.spacingXL) {
@@ -446,11 +536,11 @@ struct EmptyChatView: View {
             }
             
             VStack(spacing: AppTheme.spacingXS) {
-                Text(L10n.raw("开启一段奇妙对话", "Start a conversation", lang: languageSettings.current))
+                Text(title ?? L10n.raw("开启一段奇妙对话", "Start a conversation", lang: languageSettings.current))
                     .font(AppTheme.Typography.title3)
                     .foregroundColor(AppTheme.primaryText)
                 
-                Text(L10n.raw("在这里与好友畅聊", "Chat with friends here", lang: languageSettings.current))
+                Text(subtitle ?? L10n.raw("在这里与好友畅聊", "Chat with friends here", lang: languageSettings.current))
                     .font(AppTheme.Typography.subheadline)
                     .foregroundColor(AppTheme.secondaryText)
                     .multilineTextAlignment(.center)
@@ -461,7 +551,7 @@ struct EmptyChatView: View {
                 Button(action: onStart) {
                     HStack(spacing: 8) {
                         Image(systemName: "plus.circle.fill")
-                        Text(L10n.raw("开始新对话", "New chat", lang: languageSettings.current))
+                        Text(actionTitle ?? L10n.raw("开始新对话", "New chat", lang: languageSettings.current))
                     }
                     .font(AppTheme.Typography.headline)
                     .foregroundColor(.white)

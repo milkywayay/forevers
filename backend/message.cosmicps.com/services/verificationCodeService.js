@@ -1,10 +1,13 @@
-const crypto = require('crypto');
 const { pool } = require('../config/database');
 
 /**
  * 验证码服务
  */
 class VerificationCodeService {
+  normalizeIdentifier(identifier) {
+    return String(identifier || '').trim().toLowerCase();
+  }
+
   /**
    * 生成6位数字验证码
    * @returns {string} - 验证码
@@ -14,7 +17,7 @@ class VerificationCodeService {
   }
 
   /**
-   * 保存验证码到数据库
+   * 保存验证码到数据库（过期时间用 MySQL NOW()，避免 Node/DB 时区偏差）
    * @param {string} email - 邮箱或手机号
    * @param {string} code - 验证码
    * @param {string} type - 类型：'email' 或 'sms'
@@ -23,18 +26,20 @@ class VerificationCodeService {
    */
   async saveCode(email, code, type = 'email', expiresInMinutes = 10) {
     try {
-      const expiresAt = new Date(Date.now() + expiresInMinutes * 60 * 1000);
-      
+      const identifier = this.normalizeIdentifier(email);
+      const minutes = Math.max(1, Number(expiresInMinutes) || 10);
+
       // 先删除该邮箱/手机号的旧验证码
       await pool.execute(
         'DELETE FROM verification_codes WHERE identifier = ? AND type = ?',
-        [email.toLowerCase(), type]
+        [identifier, type]
       );
 
-      // 插入新验证码
+      // 用数据库墙钟计算过期，避免 JS Date 与 TIMESTAMP 时区错位导致“刚发送就过期”
       await pool.execute(
-        'INSERT INTO verification_codes (identifier, code, type, expires_at) VALUES (?, ?, ?, ?)',
-        [email.toLowerCase(), code, type, expiresAt]
+        `INSERT INTO verification_codes (identifier, code, type, expires_at)
+         VALUES (?, ?, ?, DATE_ADD(NOW(), INTERVAL ? MINUTE))`,
+        [identifier, String(code).trim(), type, minutes]
       );
 
       return true;
@@ -45,33 +50,99 @@ class VerificationCodeService {
   }
 
   /**
-   * 验证验证码
-   * @param {string} email - 邮箱或手机号
-   * @param {string} code - 验证码
-   * @param {string} type - 类型：'email' 或 'sms'
-   * @returns {Promise<boolean>} - 是否验证成功
+   * @returns {Promise<{ok: boolean, reason?: string}>}
+   * reason: missing | mismatch | expired | used
    */
-  async verifyCode(email, code, type = 'email') {
+  async verifyCodeDetailed(email, code, type = 'email') {
     try {
-      const [rows] = await pool.execute(
-        'SELECT * FROM verification_codes WHERE identifier = ? AND code = ? AND type = ? AND expires_at > NOW() AND used = 0',
-        [email.toLowerCase(), code, type]
-      );
-
-      if (rows.length === 0) {
-        return false;
+      const identifier = this.normalizeIdentifier(email);
+      const normalizedCode = String(code || '').trim();
+      if (!identifier || !normalizedCode) {
+        return { ok: false, reason: 'missing' };
       }
 
-      // 标记验证码为已使用
-      await pool.execute(
-        'UPDATE verification_codes SET used = 1 WHERE id = ?',
-        [rows[0].id]
+      const [rows] = await pool.execute(
+        `SELECT id, code, used,
+                expires_at,
+                (expires_at > NOW()) AS not_expired,
+                TIMESTAMPDIFF(SECOND, NOW(), expires_at) AS secs_left
+         FROM verification_codes
+         WHERE identifier = ? AND type = ?
+         ORDER BY id DESC
+         LIMIT 1`,
+        [identifier, type]
       );
 
-      return true;
+      if (!rows.length) {
+        console.warn('[VerificationCode] no code row', { identifier, type });
+        return { ok: false, reason: 'missing' };
+      }
+
+      const row = rows[0];
+      const notExpired = row.not_expired === 1 || row.not_expired === true || Number(row.secs_left) > 0;
+      if (Number(row.used) === 1) {
+        console.warn('[VerificationCode] already used', { identifier, id: row.id });
+        return { ok: false, reason: 'used' };
+      }
+      if (!notExpired) {
+        console.warn('[VerificationCode] expired', {
+          identifier,
+          id: row.id,
+          secs_left: row.secs_left,
+          expires_at: row.expires_at,
+        });
+        return { ok: false, reason: 'expired' };
+      }
+      if (String(row.code) !== normalizedCode) {
+        console.warn('[VerificationCode] mismatch', {
+          identifier,
+          id: row.id,
+          expect: row.code,
+          got: normalizedCode,
+        });
+        return { ok: false, reason: 'mismatch' };
+      }
+
+      await pool.execute(
+        'UPDATE verification_codes SET used = 1 WHERE id = ? AND used = 0',
+        [row.id]
+      );
+
+      return { ok: true };
     } catch (error) {
       console.error('[VerificationCode] Verify code error:', error);
-      return false;
+      return { ok: false, reason: 'missing' };
+    }
+  }
+
+  /**
+   * 验证验证码
+   * @returns {Promise<boolean>}
+   */
+  async verifyCode(email, code, type = 'email') {
+    const result = await this.verifyCodeDetailed(email, code, type);
+    return result.ok;
+  }
+
+  verifyFailureMessage(reason, lang = 'zh') {
+    const en = String(lang || '').toLowerCase().startsWith('en');
+    switch (reason) {
+      case 'expired':
+        return en
+          ? 'Verification code expired. Please request a new one.'
+          : '验证码已过期，请重新获取';
+      case 'used':
+        return en
+          ? 'Verification code already used. Please request a new one.'
+          : '验证码已使用，请重新获取';
+      case 'mismatch':
+        return en
+          ? 'Incorrect verification code. Please use the latest email.'
+          : '验证码不正确，请填写最新一封邮件中的验证码';
+      default:
+        return en
+          ? 'Verification code invalid or expired. Please request a new one.'
+          : '验证码错误或已过期，请重新获取';
     }
   }
 

@@ -70,7 +70,7 @@ struct VideoPlayerComponent: View {
                 if let error = error {
                     VStack {
                         Spacer()
-                        Text("加载失败: \(error.localizedDescription)")
+                        Text(L10n.raw("加载失败: \(error.localizedDescription)", "Load failed: \(error.localizedDescription)", lang: L10n.lang))
                             .font(.caption)
                             .foregroundColor(.white)
                             .padding(8)
@@ -121,7 +121,11 @@ struct VideoPlayerComponent: View {
     
     private func playVideo(muted: Bool = false) {
         guard let videoUrl = URL(string: url) else {
-            error = NSError(domain: "VideoPlayerError", code: 0, userInfo: [NSLocalizedDescriptionKey: "无效的视频URL"])
+            error = NSError(
+                domain: "VideoPlayerError",
+                code: 0,
+                userInfo: [NSLocalizedDescriptionKey: L10n.raw("无效的视频URL", "Invalid video URL", lang: L10n.lang)]
+            )
             return
         }
         

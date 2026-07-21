@@ -32,6 +32,7 @@ class APIService: NSObject, URLSessionDelegate {
         print("🔧 Session delegate set: \(session.delegate != nil)")
         print("🔧 Base URL: \(APIConfig.currentBaseURL)")
         print("🔧 Socket URL: \(APIConfig.currentSocketURL)")
+        print("🔧 Server region: \(APIConfig.activeRegion.rawValue)")
         #endif
     }
     
@@ -68,9 +69,8 @@ class APIService: NSObject, URLSessionDelegate {
         
         let host = challenge.protectionSpace.host
         
-        // 正式版与调试版均信任本应用后端域名，避免正式版因证书链/自签名等出现「安全连接失败」
-        let allowedHosts = ["message.cosmicps.com", "cosmicps.com", "82.156.87.57", "myqcloud.com"]
-        if allowedHosts.contains(where: { host.contains($0) }) {
+        // 正式版与调试版信任本应用后端主机（精确匹配 / 后缀边界，含硅谷 IP）
+        if APIConfig.isTrustedAPIHost(host) {
             #if DEBUG
             print("✅ [SSL] Accepting certificate for: \(host)")
             #endif
@@ -386,6 +386,12 @@ class APIService: NSObject, URLSessionDelegate {
         let body = try? JSONSerialization.data(withJSONObject: bodyDict)
         return request(endpoint: "/auth/login", method: "POST", body: body)
     }
+
+    func loginWithWeChat(code: String) -> AnyPublisher<AuthResponse, Error> {
+        let bodyDict: [String: Any] = ["code": code]
+        let body = try? JSONSerialization.data(withJSONObject: bodyDict)
+        return request(endpoint: "/auth/wechat", method: "POST", body: body)
+    }
     
     func verifyToken() -> AnyPublisher<UserProfile, Error> {
         return request(endpoint: "/auth/verify")
@@ -418,12 +424,23 @@ class APIService: NSObject, URLSessionDelegate {
         return request(endpoint: "/user/profile")
     }
     
-    func updateProfile(nickname: String?, avatar_url: String?, theme_color: String?, chat_background: String?, chat_background_opacity: Double? = nil) -> AnyPublisher<UserProfile, Error> {
+    func updateProfile(
+        nickname: String?,
+        avatar_url: String?,
+        theme_color: String?,
+        chat_background: String?,
+        chat_background_opacity: Double? = nil,
+        clearChatBackground: Bool = false
+    ) -> AnyPublisher<UserProfile, Error> {
         var body: [String: Any] = [:]
         if let nickname = nickname { body["nickname"] = nickname }
         if let avatar_url = avatar_url { body["avatar_url"] = avatar_url }
         if let theme_color = theme_color { body["theme_color"] = theme_color }
-        if let chat_background = chat_background { body["chat_background"] = chat_background }
+        if clearChatBackground {
+            body["chat_background"] = NSNull()
+        } else if let chat_background = chat_background {
+            body["chat_background"] = chat_background
+        }
         if let chat_background_opacity = chat_background_opacity { body["chat_background_opacity"] = chat_background_opacity }
         
         print("📸 [API] 开始更新用户资料")
@@ -450,8 +467,22 @@ class APIService: NSObject, URLSessionDelegate {
             .eraseToAnyPublisher()
     }
     
-    func updateProfileAsync(nickname: String?, avatar_url: String?, theme_color: String?, chat_background: String?, chat_background_opacity: Double? = nil) async throws -> UserProfile {
-        try await updateProfile(nickname: nickname, avatar_url: avatar_url, theme_color: theme_color, chat_background: chat_background, chat_background_opacity: chat_background_opacity).async()
+    func updateProfileAsync(
+        nickname: String?,
+        avatar_url: String?,
+        theme_color: String?,
+        chat_background: String?,
+        chat_background_opacity: Double? = nil,
+        clearChatBackground: Bool = false
+    ) async throws -> UserProfile {
+        try await updateProfile(
+            nickname: nickname,
+            avatar_url: avatar_url,
+            theme_color: theme_color,
+            chat_background: chat_background,
+            chat_background_opacity: chat_background_opacity,
+            clearChatBackground: clearChatBackground
+        ).async()
     }
     
     func getUserById(userId: Int) -> AnyPublisher<UserProfile, Error> {
@@ -549,6 +580,77 @@ class APIService: NSObject, URLSessionDelegate {
     func updateSessionTitleAsync(sessionId: Int, title: String?) async throws -> ChatSessionResponse {
         try await updateSessionTitle(sessionId: sessionId, title: title).async()
     }
+
+    /// 更新会话偏好（备注 / 置顶 / 免打扰）
+    func updateSessionPreferencesAsync(
+        sessionId: Int,
+        title: String? = nil,
+        isPinned: Bool? = nil,
+        isMuted: Bool? = nil
+    ) async throws -> ChatSessionResponse {
+        var body: [String: Any] = [:]
+        if let title { body["title"] = title }
+        if let isPinned { body["is_pinned"] = isPinned }
+        if let isMuted { body["is_muted"] = isMuted }
+        let data = try? JSONSerialization.data(withJSONObject: body)
+        return try await request(endpoint: "/chat/sessions/\(sessionId)", method: "PUT", body: data).async()
+    }
+
+    func markSessionReadAsync(sessionId: Int, lastReadMessageId: Int) async throws -> MarkReadResponse {
+        let body: [String: Any] = ["last_read_message_id": lastReadMessageId]
+        let data = try? JSONSerialization.data(withJSONObject: body)
+        return try await request(
+            endpoint: "/chat/sessions/\(sessionId)/mark-read",
+            method: "POST",
+            body: data
+        ).async()
+    }
+
+    func searchMessagesAsync(query: String, sessionId: Int) async throws -> MessageSearchResponse {
+        let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+        return try await request(
+            endpoint: "/chat/sessions/\(sessionId)/messages/search?q=\(encoded)"
+        ).async()
+    }
+
+    func updateGroupAsync(
+        groupId: Int,
+        name: String? = nil,
+        avatarUrl: String? = nil,
+        announcement: String? = nil
+    ) async throws -> GroupInfoResponse {
+        var body: [String: Any] = [:]
+        if let name { body["name"] = name }
+        if let avatarUrl { body["avatar_url"] = avatarUrl }
+        if let announcement { body["announcement"] = announcement }
+        let data = try? JSONSerialization.data(withJSONObject: body)
+        return try await request(endpoint: "/chat/groups/\(groupId)", method: "PUT", body: data).async()
+    }
+
+    func muteGroupMemberAsync(groupId: Int, userId: Int, muted: Bool) async throws -> DeleteResponse {
+        let body: [String: Any] = ["muted": muted]
+        let data = try? JSONSerialization.data(withJSONObject: body)
+        return try await request(
+            endpoint: "/chat/groups/\(groupId)/members/\(userId)/mute",
+            method: "POST",
+            body: data
+        ).async()
+    }
+
+    func reportAsync(targetType: String, targetId: Int, reason: String) async throws -> ReportResponse {
+        let body: [String: Any] = [
+            "target_type": targetType,
+            "target_id": targetId,
+            "reason": reason
+        ]
+        let data = try? JSONSerialization.data(withJSONObject: body)
+        return try await request(endpoint: "/reports", method: "POST", body: data).async()
+    }
+
+    func getOnlineStatusAsync(userIds: [Int]) async throws -> OnlineStatusResponse {
+        let ids = userIds.map(String.init).joined(separator: ",")
+        return try await request(endpoint: "/users/online-status?ids=\(ids)").async()
+    }
     
     func deleteSession(sessionId: Int) -> AnyPublisher<DeleteResponse, Error> {
         return request(endpoint: "/chat/sessions/\(sessionId)", method: "DELETE")
@@ -628,23 +730,78 @@ class APIService: NSObject, URLSessionDelegate {
     func getVirtualCharacters() -> AnyPublisher<VirtualCharactersResponse, Error> {
         return request(endpoint: "/ai/virtual-characters")
     }
+
+    func getVirtualCharacter(characterId: Int) -> AnyPublisher<VirtualCharacterResponse, Error> {
+        return request(endpoint: "/ai/virtual-characters/\(characterId)")
+    }
     
     func createVirtualCharacter(
         name: String,
         avatar_url: String? = nil,
         personality: String? = nil,
-        background_story: String? = nil
+        background_story: String? = nil,
+        avatar_style: String? = nil
     ) -> AnyPublisher<VirtualCharacterResponse, Error> {
         var body: [String: Any] = ["name": name]
         if let avatar_url = avatar_url { body["avatar_url"] = avatar_url }
         if let personality = personality { body["personality"] = personality }
         if let background_story = background_story { body["background_story"] = background_story }
+        if let avatar_style = avatar_style { body["avatar_style"] = avatar_style }
         let data = try? JSONSerialization.data(withJSONObject: body)
         return request(endpoint: "/ai/virtual-characters", method: "POST", body: data)
     }
 
     func deleteVirtualCharacter(characterId: Int) -> AnyPublisher<DeleteResponse, Error> {
         return request(endpoint: "/ai/virtual-characters/\(characterId)", method: "DELETE")
+    }
+
+    func updateVirtualCharacter(
+        characterId: Int,
+        name: String? = nil,
+        avatar_url: String? = nil,
+        personality: String? = nil,
+        background_story: String? = nil
+    ) -> AnyPublisher<VirtualCharacterResponse, Error> {
+        var body: [String: Any] = [:]
+        if let name { body["name"] = name }
+        if let avatar_url { body["avatar_url"] = avatar_url }
+        if let personality { body["personality"] = personality }
+        if let background_story { body["background_story"] = background_story }
+        let data = try? JSONSerialization.data(withJSONObject: body)
+        return request(endpoint: "/ai/virtual-characters/\(characterId)", method: "PUT", body: data)
+    }
+
+    func getCharacterMemories(characterId: Int) -> AnyPublisher<CharacterMemoriesResponse, Error> {
+        return request(endpoint: "/ai/virtual-characters/\(characterId)/memories")
+    }
+
+    func deleteCharacterMemory(characterId: Int, memoryId: Int) -> AnyPublisher<SimpleSuccessResponse, Error> {
+        return request(
+            endpoint: "/ai/virtual-characters/\(characterId)/memories/\(memoryId)",
+            method: "DELETE"
+        )
+    }
+
+    func getProactiveSettings(characterId: Int) -> AnyPublisher<ProactiveSettingsResponse, Error> {
+        return request(endpoint: "/ai/virtual-characters/\(characterId)/proactive")
+    }
+
+    func updateProactiveSettings(
+        characterId: Int,
+        enabled: Bool? = nil,
+        morningEnabled: Bool? = nil,
+        eveningEnabled: Bool? = nil
+    ) -> AnyPublisher<ProactiveSettingsResponse, Error> {
+        var body: [String: Any] = [:]
+        if let enabled { body["enabled"] = enabled }
+        if let morningEnabled { body["morning_enabled"] = morningEnabled }
+        if let eveningEnabled { body["evening_enabled"] = eveningEnabled }
+        let data = try? JSONSerialization.data(withJSONObject: body)
+        return request(endpoint: "/ai/virtual-characters/\(characterId)/proactive", method: "PUT", body: data)
+    }
+
+    func getCharacterAffinity(characterId: Int) -> AnyPublisher<AffinityInfo, Error> {
+        return request(endpoint: "/ai/virtual-characters/\(characterId)/affinity")
     }
     
     func generateAIReply(sessionId: Int, message: String, replyToMessageId: Int? = nil, lang: String? = nil) -> AnyPublisher<MessageResponse, Error> {
@@ -681,7 +838,11 @@ class APIService: NSObject, URLSessionDelegate {
     }
     
     func uploadImage(imageData: Data) -> AnyPublisher<UploadResponse, Error> {
-        return uploadFile(endpoint: "/upload/image", fieldName: "image", data: imageData, mimeType: "image/jpeg", filename: "image.jpg")
+        uploadImage(imageData: imageData, mimeType: "image/jpeg", filename: "image.jpg")
+    }
+
+    func uploadImage(imageData: Data, mimeType: String, filename: String) -> AnyPublisher<UploadResponse, Error> {
+        return uploadFile(endpoint: "/upload/image", fieldName: "image", data: imageData, mimeType: mimeType, filename: filename)
     }
     
     func uploadVideo(videoData: Data) -> AnyPublisher<UploadResponse, Error> {
@@ -868,14 +1029,40 @@ class APIService: NSObject, URLSessionDelegate {
     func getVirtualCharactersAsync() async throws -> VirtualCharactersResponse {
         try await getVirtualCharacters().async()
     }
+
+    func getVirtualCharacterAsync(characterId: Int) async throws -> VirtualCharacterResponse {
+        try await getVirtualCharacter(characterId: characterId).async()
+    }
     
     func createVirtualCharacterAsync(
         name: String,
         avatar_url: String? = nil,
         personality: String? = nil,
-        background_story: String? = nil
+        background_story: String? = nil,
+        avatar_style: String? = nil
     ) async throws -> VirtualCharacterResponse {
         try await createVirtualCharacter(
+            name: name,
+            avatar_url: avatar_url,
+            personality: personality,
+            background_story: background_story,
+            avatar_style: avatar_style
+        ).async()
+    }
+
+    func deleteVirtualCharacterAsync(characterId: Int) async throws -> DeleteResponse {
+        try await deleteVirtualCharacter(characterId: characterId).async()
+    }
+
+    func updateVirtualCharacterAsync(
+        characterId: Int,
+        name: String? = nil,
+        avatar_url: String? = nil,
+        personality: String? = nil,
+        background_story: String? = nil
+    ) async throws -> VirtualCharacterResponse {
+        try await updateVirtualCharacter(
+            characterId: characterId,
             name: name,
             avatar_url: avatar_url,
             personality: personality,
@@ -883,8 +1070,34 @@ class APIService: NSObject, URLSessionDelegate {
         ).async()
     }
 
-    func deleteVirtualCharacterAsync(characterId: Int) async throws -> DeleteResponse {
-        try await deleteVirtualCharacter(characterId: characterId).async()
+    func getCharacterMemoriesAsync(characterId: Int) async throws -> CharacterMemoriesResponse {
+        try await getCharacterMemories(characterId: characterId).async()
+    }
+
+    func deleteCharacterMemoryAsync(characterId: Int, memoryId: Int) async throws -> SimpleSuccessResponse {
+        try await deleteCharacterMemory(characterId: characterId, memoryId: memoryId).async()
+    }
+
+    func getProactiveSettingsAsync(characterId: Int) async throws -> ProactiveSettingsResponse {
+        try await getProactiveSettings(characterId: characterId).async()
+    }
+
+    func updateProactiveSettingsAsync(
+        characterId: Int,
+        enabled: Bool? = nil,
+        morningEnabled: Bool? = nil,
+        eveningEnabled: Bool? = nil
+    ) async throws -> ProactiveSettingsResponse {
+        try await updateProactiveSettings(
+            characterId: characterId,
+            enabled: enabled,
+            morningEnabled: morningEnabled,
+            eveningEnabled: eveningEnabled
+        ).async()
+    }
+
+    func getCharacterAffinityAsync(characterId: Int) async throws -> AffinityInfo {
+        try await getCharacterAffinity(characterId: characterId).async()
     }
     
     func generateAIReplyAsync(sessionId: Int, message: String, replyToMessageId: Int? = nil, lang: String? = nil) async throws -> MessageResponse {
@@ -905,6 +1118,10 @@ class APIService: NSObject, URLSessionDelegate {
     
     func uploadImageAsync(imageData: Data) async throws -> UploadResponse {
         try await uploadImage(imageData: imageData).async()
+    }
+
+    func uploadImageAsync(imageData: Data, mimeType: String, filename: String) async throws -> UploadResponse {
+        try await uploadImage(imageData: imageData, mimeType: mimeType, filename: filename).async()
     }
     
     func uploadVideoAsync(videoData: Data) async throws -> UploadResponse {
@@ -960,7 +1177,21 @@ struct GroupInfo: Codable {
     let id: Int
     let name: String
     let avatar_url: String?
+    let announcement: String?
     let created_at: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, avatar_url, announcement, created_at
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        avatar_url = try c.decodeIfPresent(String.self, forKey: .avatar_url)
+        announcement = try c.decodeIfPresent(String.self, forKey: .announcement)
+        created_at = try c.decodeIfPresent(String.self, forKey: .created_at)
+    }
 }
 
 struct GroupMemberInfo: Codable {
@@ -968,6 +1199,20 @@ struct GroupMemberInfo: Codable {
     let role: String
     let nickname: String?
     let avatar_url: String?
+    let is_muted: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case user_id, role, nickname, avatar_url, is_muted
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        user_id = try c.decode(Int.self, forKey: .user_id)
+        role = try c.decode(String.self, forKey: .role)
+        nickname = try c.decodeIfPresent(String.self, forKey: .nickname)
+        avatar_url = try c.decodeIfPresent(String.self, forKey: .avatar_url)
+        is_muted = try c.decodeBoolOrIntIfPresent(forKey: .is_muted)
+    }
 }
 
 struct InviteGroupMembersResponse: Codable {

@@ -120,6 +120,11 @@ extension View {
     func cardStyle(cornerRadius: CGFloat = AppTheme.cornerRadiusL, padding: CGFloat = AppTheme.padding) -> some View {
         modifier(CardModifier(cornerRadius: cornerRadius, padding: padding))
     }
+
+    /// 在次级页面隐藏主 Tab 底栏（iOS 18 浮动 TabBar 需 SwiftUI toolbar API）
+    func hidesMainTabBar() -> some View {
+        toolbar(.hidden, for: .tabBar)
+    }
 }
 
 // MARK: - 主按钮样式

@@ -31,7 +31,11 @@ final class VoiceRecorder: NSObject, ObservableObject {
         recorder?.delegate = self
         recorder?.isMeteringEnabled = true
         guard recorder?.record() == true else {
-            throw NSError(domain: "VoiceRecorder", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法开始录音"])
+            throw NSError(
+                domain: "VoiceRecorder",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: L10n.raw("无法开始录音", "Unable to start recording", lang: L10n.lang)]
+            )
         }
 
         lastRecordingURL = url

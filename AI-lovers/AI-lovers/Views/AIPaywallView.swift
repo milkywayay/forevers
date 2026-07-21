@@ -94,7 +94,7 @@ struct AIPaywallView: View {
                     Button {
                         onTestAddCredits(20)
                     } label: {
-                        Text("测试：增加 20 次")
+                        Text(L10n.raw("测试：增加 20 次", "Test: add 20 credits", lang: languageSettings.current))
                             .foregroundColor(themeColor)
                     }
                     .padding(.top, 6)

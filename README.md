@@ -7,13 +7,14 @@ AI companion chat app with social features — real-time messaging, AI character
 | **中文名** | 浮生寰语 |
 | **英文名** | VanishWord |
 | **Bundle ID** | `com.milkyway.forevers` |
-| **平台** | iOS (primary), Android (scaffold) |
+| **平台** | iOS (primary), Android (scaffold), HarmonyOS NEXT (纯血鸿蒙) |
 
 ## Repository structure
 
 ```
 ├── AI-lovers/              # iOS app (SwiftUI, Xcode)
 ├── AI-lovers-android/      # Android client (in progress)
+├── AI-lovers-harmony/      # HarmonyOS NEXT client (ArkTS)
 ├── backend/
 │   └── message.cosmicps.com/   # Node.js API server
 ├── index.html              # Landing page

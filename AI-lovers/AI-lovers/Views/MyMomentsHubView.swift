@@ -65,6 +65,7 @@ struct MyMomentsHubView: View {
         }
         .navigationTitle(L10n.raw("我的朋友圈", "My Moments", lang: languageSettings.current))
         .navigationBarTitleDisplayMode(.inline)
+        .hidesMainTabBar()
         .onAppear {
             Task { await notificationsVM.refreshUnreadCount() }
         }

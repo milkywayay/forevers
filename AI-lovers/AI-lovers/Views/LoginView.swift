@@ -1,16 +1,15 @@
 import SwiftUI
 
-// 简单的邮箱验证器
-private func validator() -> EmailValidator {
-    return EmailValidator()
-}
-
 struct EmailValidator {
     func isEmail(_ email: String) -> Bool {
         let emailRegex = "[A-Z0-9a-z._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,64}"
-        let emailPredicate = NSPredicate(format:"SELF MATCHES %@", emailRegex)
+        let emailPredicate = NSPredicate(format: "SELF MATCHES %@", emailRegex)
         return emailPredicate.evaluate(with: email)
     }
+}
+
+enum AuthFocusField: Hashable {
+    case email, nickname, password, code
 }
 
 struct LoginView: View {
@@ -24,358 +23,436 @@ struct LoginView: View {
     @State private var verificationCode = ""
     @State private var showForgotPassword = false
     @State private var agreedToPrivacyPolicy = false
-    
+    @FocusState private var focusedField: AuthFocusField?
+
     private let privacyPolicyURL = URL(string: "https://message.cosmicps.com/privacy.html")!
-    
+    private let brand = AppTheme.accentGreen
+
+    private var canSubmit: Bool {
+        guard agreedToPrivacyPolicy,
+              !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !password.isEmpty,
+              !authViewModel.isLoading else { return false }
+        if isRegisterMode {
+            return authViewModel.codeSent && verificationCode.trimmingCharacters(in: .whitespacesAndNewlines).count == 6
+        }
+        return true
+    }
+
     var body: some View {
         ZStack {
-            // 高端渐变背景：沉稳青绿到深灰蓝
-            LinearGradient(
-                gradient: Gradient(colors: [
-                    Color(red: 0.06, green: 0.12, blue: 0.18),
-                    Color(red: 0.10, green: 0.18, blue: 0.24),
-                    Color(red: 0.08, green: 0.14, blue: 0.22)
-                ]),
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
-            
-            // 柔和光晕
-            Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [
-                            Color(red: 0.12, green: 0.45, blue: 0.52).opacity(0.25),
-                            Color.clear
-                        ],
-                        center: .center,
-                        startRadius: 0,
-                        endRadius: 220
-                    )
-                )
-                .frame(width: 440, height: 440)
-                .offset(x: -120, y: -180)
-                .blur(radius: 60)
-            
-            Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [
-                            Color(red: 0.08, green: 0.35, blue: 0.45).opacity(0.2),
-                            Color.clear
-                        ],
-                        center: .center,
-                        startRadius: 0,
-                        endRadius: 180
-                    )
-                )
-                .frame(width: 360, height: 360)
-                .offset(x: 140, y: 320)
-                .blur(radius: 50)
-            
-            ScrollView {
-                VStack(spacing: AppTheme.spacingXL) {
-                    // Logo / 标题
-                    VStack(spacing: 20) {
-                        ZStack {
-                            Circle()
-                                .fill(
-                                    LinearGradient(
-                                        colors: [
-                                            Color(red: 0.08, green: 0.55, blue: 0.52),
-                                            Color(red: 0.06, green: 0.42, blue: 0.48)
-                                        ],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    )
-                                )
-                                .frame(width: 88, height: 88)
-                                .shadow(color: Color(red: 0.05, green: 0.5, blue: 0.48).opacity(0.4), radius: 16, x: 0, y: 8)
-                            
-                            Image(systemName: "heart.fill")
-                                .font(.system(size: 42, weight: .medium))
-                                .foregroundColor(.white)
-                        }
-                        
-                        VStack(spacing: 6) {
-                            Text(L10n.appName(lang: languageSettings.current))
-                                .font(AppTheme.Typography.largeTitle)
-                                .foregroundColor(.white)
-                                .tracking(1.2)
-                            
-                            Text(isRegisterMode
-                                 ? L10n.raw("创建新账户", "Create account", lang: languageSettings.current)
-                                 : L10n.raw("欢迎回来", "Welcome back", lang: languageSettings.current))
-                                .font(AppTheme.Typography.subheadline)
-                                .foregroundColor(.white.opacity(0.72))
-                        }
-                    }
-                    .padding(.top, 52)
-                    
-                    // 表单卡片（毛玻璃感）
-                    VStack(spacing: AppTheme.spacingL) {
-                        VStack(spacing: AppTheme.spacingS) {
-                            // 邮箱输入
-                            CustomTextField(
+            AuthAtmosphereBackground()
+
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 0) {
+                    brandHeader
+                        .padding(.top, 56)
+                        .padding(.bottom, 28)
+
+                    VStack(spacing: 22) {
+                        modeSwitcher
+
+                        VStack(spacing: 14) {
+                            AuthInputField(
+                                icon: "envelope",
                                 placeholder: L10n.raw("邮箱", "Email", lang: languageSettings.current),
                                 text: $email,
-                                icon: "envelope.fill"
+                                keyboard: .emailAddress,
+                                focused: $focusedField,
+                                field: .email
                             )
-                            .keyboardType(.emailAddress)
-                            .autocapitalization(.none)
-                            
-                            // 昵称输入（仅注册时显示）
+
                             if isRegisterMode {
-                                CustomTextField(
+                                AuthInputField(
+                                    icon: "person",
                                     placeholder: L10n.raw("昵称（可选）", "Nickname (optional)", lang: languageSettings.current),
                                     text: $nickname,
-                                    icon: "person.fill"
+                                    keyboard: .default,
+                                    focused: $focusedField,
+                                    field: .nickname
                                 )
                             }
-                            
-                            // 密码输入
-                            HStack {
-                                Image(systemName: "lock.fill")
-                                    .foregroundColor(.gray)
-                                    .frame(width: 20)
-                                
-                                if showPassword {
-                                    TextField(L10n.raw("密码", "Password", lang: languageSettings.current), text: $password)
-                                        .textFieldStyle(PlainTextFieldStyle())
-                                        .foregroundColor(.primary)
-                                } else {
-                                    SecureField(L10n.raw("密码", "Password", lang: languageSettings.current), text: $password)
-                                        .textFieldStyle(PlainTextFieldStyle())
-                                        .foregroundColor(.primary)
-                                }
-                                
-                                Button(action: { showPassword.toggle() }) {
-                                    Image(systemName: showPassword ? "eye.slash.fill" : "eye.fill")
-                                        .foregroundColor(.gray)
-                                }
-                            }
-                            .padding(.horizontal, AppTheme.padding)
-                            .padding(.vertical, 14)
-                            .background(Color(.systemBackground))
-                            .clipShape(RoundedRectangle(cornerRadius: AppTheme.cornerRadius, style: .continuous))
-                            .shadow(color: Color.black.opacity(0.06), radius: 8, x: 0, y: 4)
-                            
-                            // 验证码输入（仅注册时显示）
-                            if isRegisterMode {
-                                HStack(spacing: 12) {
-                                    CustomTextField(
-                                        placeholder: L10n.raw("验证码", "Code", lang: languageSettings.current),
-                                        text: $verificationCode,
-                                        icon: "key.fill"
-                                    )
-                                    .keyboardType(.numberPad)
-                                    
-                                    Button(action: {
-                                        if !email.isEmpty && EmailValidator().isEmail(email) {
-                                            authViewModel.sendVerificationCode(email: email)
-                                        }
-                                    }) {
-                                        Text(authViewModel.codeCountdown > 0
-                                             ? "\(authViewModel.codeCountdown)s"
-                                             : L10n.raw("发送验证码", "Send", lang: languageSettings.current))
-                                            .font(.system(size: 14, weight: .bold))
-                                            .foregroundColor(.white)
-                                            .padding(.horizontal, 16)
-                                            .padding(.vertical, 12)
-                                            .frame(minWidth: 100)
-                                            .background(
-                                                (authViewModel.codeCountdown > 0 || email.isEmpty) ?
-                                                Color.gray.opacity(0.5) : AppTheme.accentGreen
-                                            )
-                                            .clipShape(RoundedRectangle(cornerRadius: AppTheme.cornerRadius, style: .continuous))
-                                    }
-                                    .disabled(authViewModel.codeCountdown > 0 || email.isEmpty || authViewModel.isLoading)
-                                }
-                                
-                                // 开发环境显示验证码
-                                #if DEBUG
-                                if let sentCode = authViewModel.sentCode {
-                                    Text("验证码（开发环境）: \(sentCode)")
-                                        .font(.caption)
-                                        .foregroundColor(.green)
-                                }
-                                #endif
 
-                                if let hint = authViewModel.codeSentHint {
-                                    HStack(alignment: .top, spacing: 6) {
-                                        Image(systemName: "envelope.badge")
-                                        Text(hint)
-                                    }
-                                    .font(.caption)
-                                    .foregroundColor(.white.opacity(0.85))
-                                    .padding(.horizontal, 4)
-                                }
+                            AuthPasswordField(
+                                placeholder: L10n.raw("密码", "Password", lang: languageSettings.current),
+                                text: $password,
+                                showPassword: $showPassword,
+                                focused: $focusedField,
+                                field: .password
+                            )
+
+                            if isRegisterMode {
+                                verificationRow
                             }
                         }
-                        
-                        // 错误提示
+
                         if let errorMessage = authViewModel.errorMessage {
-                            HStack {
-                                Image(systemName: "exclamationmark.circle.fill")
-                                Text(errorMessage)
-                            }
-                            .font(.caption)
-                            .foregroundColor(.red)
-                            .padding(.horizontal)
+                            errorBanner(errorMessage)
                         }
-                        
-                        // 隐私政策同意（登录/注册前必选）
-                        HStack(alignment: .top, spacing: 10) {
-                            Button(action: { agreedToPrivacyPolicy.toggle() }) {
-                                Image(systemName: agreedToPrivacyPolicy ? "checkmark.square.fill" : "square")
-                                    .font(.system(size: 22))
-                                    .foregroundColor(agreedToPrivacyPolicy ? AppTheme.accentGreen : .white.opacity(0.7))
-                            }
-                            .buttonStyle(.plain)
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(L10n.t(.privacyAgreeLabel, lang: languageSettings.current))
-                                    .font(.system(size: 14))
-                                    .foregroundColor(.white.opacity(0.9))
-                                Link(destination: privacyPolicyURL) {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "hand.raised.square")
-                                            .font(.system(size: 12))
-                                        Text(L10n.t(.aiConsentPrivacyLink, lang: languageSettings.current))
-                                            .font(.system(size: 14))
-                                    }
-                                }
-                                .tint(AppTheme.accentGreen)
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 4)
-                        
-                        VStack(spacing: 16) {
-                            // 登录/注册按钮
-                            Button(action: handleSubmit) {
-                                HStack {
-                                    if authViewModel.isLoading {
-                                        ProgressView()
-                                            .progressViewStyle(CircularProgressViewStyle(tint: .white))
-                                    } else {
-                                        Text(isRegisterMode
-                                             ? L10n.raw("注册", "Sign up", lang: languageSettings.current)
-                                             : L10n.raw("登录", "Log in", lang: languageSettings.current))
-                                            .font(.system(size: 18, weight: .bold))
-                                    }
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 16)
-                                .background(
-                                    RoundedRectangle(cornerRadius: AppTheme.cornerRadiusL, style: .continuous)
-                                        .fill(AppTheme.gradientAccent)
-                                )
-                                .foregroundColor(.white)
-                                .shadow(color: AppTheme.accentGreen.opacity(0.35), radius: 12, x: 0, y: 6)
-                            }
-                            .disabled(authViewModel.isLoading || !agreedToPrivacyPolicy || email.isEmpty || password.isEmpty || (isRegisterMode && !authViewModel.codeSent))
-                            .opacity((authViewModel.isLoading || !agreedToPrivacyPolicy || email.isEmpty || password.isEmpty || (isRegisterMode && !authViewModel.codeSent)) ? 0.6 : 1.0)
-                            
-                            // 忘记密码（仅登录模式显示）
-                            if !isRegisterMode {
-                                Button(action: {
-                                    showForgotPassword = true
-                                }) {
-                                    Text(L10n.raw("忘记密码？", "Forgot password?", lang: languageSettings.current))
-                                        .font(.system(size: 14))
-                                        .foregroundColor(.white.opacity(0.7))
-                                }
-                            }
-                        }
-                        
-                        // 语言选择
-                        HStack {
-                            Image(systemName: "globe")
-                                .foregroundColor(.white.opacity(0.8))
-                            Text(L10n.raw("语言", "Language", lang: languageSettings.current))
-                                .font(.system(size: 14))
-                                .foregroundColor(.white.opacity(0.8))
-                            Spacer()
-                            Picker("", selection: Binding(
-                                get: { languageSettings.current },
-                                set: { languageSettings.current = $0 }
-                            )) {
-                                ForEach(AppLanguage.allCases) { lang in
-                                    Text(lang.title(lang: languageSettings.current)).tag(lang)
-                                }
-                            }
-                            .pickerStyle(.menu)
-                            .tint(.white)
-                        }
-                        .padding(.horizontal, AppTheme.padding)
-                        .padding(.vertical, 14)
-                        .background(Color.white.opacity(0.1))
-                        .clipShape(RoundedRectangle(cornerRadius: AppTheme.cornerRadius, style: .continuous))
-                        
-                        // 切换登录/注册
-                        Button(action: {
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                isRegisterMode.toggle()
-                                authViewModel.errorMessage = nil
-                                verificationCode = ""
-                                authViewModel.codeSent = false
-                                authViewModel.codeSentHint = nil
-                                authViewModel.codeCountdown = 0
-                            }
-                        }) {
-                            HStack {
-                                Text(isRegisterMode
-                                     ? L10n.raw("已有账户？", "Already have an account?", lang: languageSettings.current)
-                                     : L10n.raw("没有账户？", "No account?", lang: languageSettings.current))
-                                    .foregroundColor(.white.opacity(0.68))
-                                
-                                Text(isRegisterMode
-                                     ? L10n.raw("登录", "Log in", lang: languageSettings.current)
-                                     : L10n.raw("注册", "Sign up", lang: languageSettings.current))
-                                    .foregroundColor(AppTheme.accentGreen)
-                                    .fontWeight(.semibold)
-                            }
-                            .font(AppTheme.Typography.callout)
-                        }
-                        .padding(.top, 4)
+
+                        privacyRow
+                        primaryActions
+                        languageRow
+                        switchModeRow
                     }
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, AppTheme.spacingXL)
+                    .padding(22)
                     .background(
-                        RoundedRectangle(cornerRadius: AppTheme.cornerRadiusXL, style: .continuous)
-                            .fill(.ultraThinMaterial)
+                        RoundedRectangle(cornerRadius: 28, style: .continuous)
+                            .fill(Color.white.opacity(0.94))
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: AppTheme.cornerRadiusXL, style: .continuous)
-                            .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 28, style: .continuous)
+                            .stroke(Color.white.opacity(0.7), lineWidth: 1)
                     )
+                    .shadow(color: Color.black.opacity(0.08), radius: 28, x: 0, y: 14)
                     .padding(.horizontal, 20)
+                    .padding(.bottom, 40)
                 }
-                .padding(.bottom, 40)
             }
-            .sheet(isPresented: $showForgotPassword) {
-                ForgotPasswordView()
-                    .environmentObject(authViewModel)
-                    .environmentObject(languageSettings)
+        }
+        .sheet(isPresented: $showForgotPassword) {
+            ForgotPasswordView()
+                .environmentObject(authViewModel)
+                .environmentObject(languageSettings)
+        }
+    }
+
+    // MARK: - Sections
+
+    private var brandHeader: some View {
+        VStack(spacing: 16) {
+            ZStack {
+                Circle()
+                    .fill(Color.white.opacity(0.55))
+                    .frame(width: 92, height: 92)
+
+                Circle()
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.12, green: 0.72, blue: 0.58),
+                                Color(red: 0.05, green: 0.52, blue: 0.48)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 76, height: 76)
+                    .shadow(color: brand.opacity(0.35), radius: 18, x: 0, y: 8)
+
+                Image(systemName: "leaf.fill")
+                    .font(.system(size: 30, weight: .semibold))
+                    .foregroundColor(.white)
+                    .rotationEffect(.degrees(-18))
+            }
+
+            VStack(spacing: 8) {
+                Text(L10n.appName(lang: languageSettings.current))
+                    .font(.system(size: 34, weight: .bold, design: .rounded))
+                    .foregroundColor(Color(red: 0.08, green: 0.18, blue: 0.20))
+                    .tracking(1)
+
+                Text(
+                    isRegisterMode
+                    ? L10n.raw("用一个邮箱，开始你的浮生故事", "Create an account to begin", lang: languageSettings.current)
+                    : L10n.raw("回来继续你的对话与动态", "Welcome back to your chats & moments", lang: languageSettings.current)
+                )
+                .font(.system(size: 14, weight: .medium))
+                .foregroundColor(Color(red: 0.22, green: 0.34, blue: 0.36).opacity(0.85))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 28)
             }
         }
     }
-    
+
+    private var modeSwitcher: some View {
+        HStack(spacing: 6) {
+            modeChip(
+                title: L10n.raw("登录", "Log in", lang: languageSettings.current),
+                selected: !isRegisterMode
+            ) {
+                switchMode(toRegister: false)
+            }
+            modeChip(
+                title: L10n.raw("注册", "Sign up", lang: languageSettings.current),
+                selected: isRegisterMode
+            ) {
+                switchMode(toRegister: true)
+            }
+        }
+        .padding(5)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(red: 0.93, green: 0.96, blue: 0.95))
+        )
+    }
+
+    private func modeChip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 15, weight: selected ? .semibold : .medium))
+                .foregroundColor(selected ? .white : Color(red: 0.28, green: 0.38, blue: 0.38))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(selected ? brand : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var verificationRow: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                AuthInputField(
+                    icon: "number",
+                    placeholder: L10n.raw("6 位验证码", "6-digit code", lang: languageSettings.current),
+                    text: $verificationCode,
+                    keyboard: .numberPad,
+                    focused: $focusedField,
+                    field: .code
+                )
+
+                Button {
+                    let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if EmailValidator().isEmail(trimmed) {
+                        authViewModel.sendVerificationCode(email: trimmed)
+                    } else {
+                        authViewModel.errorMessage = L10n.raw("请输入有效的邮箱地址", "Please enter a valid email.", lang: languageSettings.current)
+                    }
+                } label: {
+                    Text(
+                        authViewModel.codeCountdown > 0
+                        ? "\(authViewModel.codeCountdown)s"
+                        : L10n.raw("获取验证码", "Get code", lang: languageSettings.current)
+                    )
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 14)
+                    .frame(minWidth: 104, minHeight: 52)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(
+                                (authViewModel.codeCountdown > 0 || email.isEmpty)
+                                ? Color.gray.opacity(0.45)
+                                : brand
+                            )
+                    )
+                }
+                .disabled(authViewModel.codeCountdown > 0 || email.isEmpty || authViewModel.isLoading)
+            }
+
+            #if DEBUG
+            if let sentCode = authViewModel.sentCode {
+                Text(L10n.raw("验证码（开发环境）: \(sentCode)", "Code (DEBUG): \(sentCode)", lang: languageSettings.current))
+                    .font(.caption)
+                    .foregroundColor(brand)
+            }
+            #endif
+
+            if let hint = authViewModel.codeSentHint {
+                Label(hint, systemImage: "envelope.badge")
+                    .font(.caption)
+                    .foregroundColor(Color(red: 0.28, green: 0.4, blue: 0.4))
+            }
+        }
+    }
+
+    private var privacyRow: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Button {
+                agreedToPrivacyPolicy.toggle()
+            } label: {
+                Image(systemName: agreedToPrivacyPolicy ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 22))
+                    .foregroundColor(agreedToPrivacyPolicy ? brand : Color.gray.opacity(0.55))
+            }
+            .buttonStyle(.plain)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(L10n.t(.privacyAgreeLabel, lang: languageSettings.current))
+                    .font(.system(size: 13))
+                    .foregroundColor(Color(red: 0.25, green: 0.32, blue: 0.34))
+                Link(destination: privacyPolicyURL) {
+                    Text(L10n.t(.aiConsentPrivacyLink, lang: languageSettings.current))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(brand)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var primaryActions: some View {
+        VStack(spacing: 14) {
+            Button(action: handleSubmit) {
+                HStack(spacing: 8) {
+                    if authViewModel.isLoading {
+                        ProgressView()
+                            .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                    } else {
+                        Text(
+                            isRegisterMode
+                            ? L10n.raw("创建账户", "Create account", lang: languageSettings.current)
+                            : L10n.raw("进入浮生寰语", "Enter", lang: languageSettings.current)
+                        )
+                        .font(.system(size: 17, weight: .bold))
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+                .background(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(
+                            canSubmit
+                            ? LinearGradient(colors: [brand, Color(red: 0.06, green: 0.55, blue: 0.48)], startPoint: .leading, endPoint: .trailing)
+                            : LinearGradient(colors: [Color.gray.opacity(0.45), Color.gray.opacity(0.45)], startPoint: .leading, endPoint: .trailing)
+                        )
+                )
+                .foregroundColor(.white)
+                .shadow(color: canSubmit ? brand.opacity(0.28) : .clear, radius: 14, x: 0, y: 8)
+            }
+            .disabled(!canSubmit)
+
+            if !isRegisterMode && WeChatBridge.isWeChatInstalled() {
+                HStack(spacing: 12) {
+                    Rectangle().fill(Color.black.opacity(0.08)).frame(height: 1)
+                    Text(L10n.raw("或", "or", lang: languageSettings.current))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Rectangle().fill(Color.black.opacity(0.08)).frame(height: 1)
+                }
+
+                Button {
+                    authViewModel.startWeChatLogin(privacyAgreed: agreedToPrivacyPolicy)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "message.fill")
+                        Text(L10n.raw("微信登录", "Continue with WeChat", lang: languageSettings.current))
+                            .font(.system(size: 16, weight: .semibold))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .foregroundColor(Color(red: 0.05, green: 0.55, blue: 0.28))
+                    .background(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Color(red: 0.05, green: 0.76, blue: 0.38).opacity(0.12))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(Color(red: 0.05, green: 0.76, blue: 0.38).opacity(0.35), lineWidth: 1)
+                    )
+                }
+                .disabled(authViewModel.isLoading || !agreedToPrivacyPolicy)
+                .opacity((authViewModel.isLoading || !agreedToPrivacyPolicy) ? 0.55 : 1)
+            }
+
+            if !isRegisterMode {
+                Button {
+                    showForgotPassword = true
+                } label: {
+                    Text(L10n.raw("忘记密码？", "Forgot password?", lang: languageSettings.current))
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(Color(red: 0.28, green: 0.4, blue: 0.4))
+                }
+            }
+        }
+    }
+
+    private var languageRow: some View {
+        HStack {
+            Label(
+                L10n.raw("语言", "Language", lang: languageSettings.current),
+                systemImage: "globe"
+            )
+            .font(.system(size: 14, weight: .medium))
+            .foregroundColor(Color(red: 0.28, green: 0.38, blue: 0.38))
+
+            Spacer()
+
+            Picker("", selection: Binding(
+                get: { languageSettings.current },
+                set: { languageSettings.current = $0 }
+            )) {
+                ForEach(AppLanguage.allCases) { lang in
+                    Text(lang.title(lang: languageSettings.current)).tag(lang)
+                }
+            }
+            .pickerStyle(.menu)
+            .tint(brand)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(red: 0.94, green: 0.97, blue: 0.96))
+        )
+    }
+
+    private var switchModeRow: some View {
+        Button {
+            switchMode(toRegister: !isRegisterMode)
+        } label: {
+            HStack(spacing: 4) {
+                Text(
+                    isRegisterMode
+                    ? L10n.raw("已有账户？", "Already have an account?", lang: languageSettings.current)
+                    : L10n.raw("没有账户？", "No account?", lang: languageSettings.current)
+                )
+                .foregroundColor(.secondary)
+                Text(
+                    isRegisterMode
+                    ? L10n.raw("去登录", "Log in", lang: languageSettings.current)
+                    : L10n.raw("去注册", "Sign up", lang: languageSettings.current)
+                )
+                .foregroundColor(brand)
+                .fontWeight(.semibold)
+            }
+            .font(.system(size: 14))
+        }
+        .buttonStyle(.plain)
+        .padding(.top, 2)
+    }
+
+    private func errorBanner(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+            Text(message)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.caption)
+        .foregroundColor(Color(red: 0.75, green: 0.18, blue: 0.18))
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.red.opacity(0.08))
+        )
+    }
+
+    private func switchMode(toRegister: Bool) {
+        withAnimation(.easeInOut(duration: 0.22)) {
+            isRegisterMode = toRegister
+            authViewModel.errorMessage = nil
+            verificationCode = ""
+            authViewModel.codeSent = false
+            authViewModel.codeSentHint = nil
+            authViewModel.codeCountdown = 0
+        }
+    }
+
     private func handleSubmit() {
-        // 验证邮箱格式
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         if !EmailValidator().isEmail(trimmedEmail) {
             authViewModel.errorMessage = L10n.raw("请输入有效的邮箱地址", "Please enter a valid email.", lang: languageSettings.current)
             return
         }
-        
-        // 验证密码不为空
         if password.isEmpty {
             authViewModel.errorMessage = L10n.raw("密码不能为空", "Password cannot be empty.", lang: languageSettings.current)
             return
         }
-        
+
         if isRegisterMode {
             let code = verificationCode.trimmingCharacters(in: .whitespacesAndNewlines)
             guard code.count == 6, code.allSatisfy({ $0.isNumber }) else {
@@ -394,27 +471,127 @@ struct LoginView: View {
     }
 }
 
-struct CustomTextField: View {
+// MARK: - Shared Auth UI
+
+struct AuthAtmosphereBackground: View {
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.90, green: 0.96, blue: 0.94),
+                    Color(red: 0.84, green: 0.93, blue: 0.91),
+                    Color(red: 0.78, green: 0.90, blue: 0.88)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+
+            Circle()
+                .fill(AppTheme.accentGreen.opacity(0.18))
+                .frame(width: 280, height: 280)
+                .blur(radius: 50)
+                .offset(x: -130, y: -220)
+
+            Circle()
+                .fill(Color(red: 0.25, green: 0.55, blue: 0.58).opacity(0.14))
+                .frame(width: 260, height: 260)
+                .blur(radius: 45)
+                .offset(x: 140, y: 280)
+        }
+    }
+}
+
+struct AuthInputField: View {
+    let icon: String
     let placeholder: String
     @Binding var text: String
-    let icon: String
-    
+    var keyboard: UIKeyboardType = .default
+    var focused: FocusState<AuthFocusField?>.Binding
+    var field: AuthFocusField
+
     var body: some View {
-        HStack {
+        HStack(spacing: 12) {
             Image(systemName: icon)
-                .foregroundColor(.gray)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(AppTheme.accentGreen.opacity(0.85))
                 .frame(width: 20)
-            
+
             TextField(placeholder, text: $text)
-                .textFieldStyle(PlainTextFieldStyle())
-                .foregroundColor(.primary) // 确保文字颜色可见
-                .font(.body) // 设置字体大小
+                .keyboardType(keyboard)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .focused(focused, equals: field)
+                .font(.system(size: 16))
         }
-        .padding(.horizontal, AppTheme.padding)
-        .padding(.vertical, 14)
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: AppTheme.cornerRadius, style: .continuous))
-        .shadow(color: Color.black.opacity(0.06), radius: 8, x: 0, y: 4)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 15)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(red: 0.96, green: 0.98, blue: 0.97))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(
+                    focused.wrappedValue == field
+                    ? AppTheme.accentGreen.opacity(0.55)
+                    : Color.black.opacity(0.05),
+                    lineWidth: 1
+                )
+        )
+    }
+}
+
+struct AuthPasswordField: View {
+    let placeholder: String
+    @Binding var text: String
+    @Binding var showPassword: Bool
+    var focused: FocusState<AuthFocusField?>.Binding
+    var field: AuthFocusField
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "lock")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(AppTheme.accentGreen.opacity(0.85))
+                .frame(width: 20)
+
+            Group {
+                if showPassword {
+                    TextField(placeholder, text: $text)
+                } else {
+                    SecureField(placeholder, text: $text)
+                }
+            }
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .focused(focused, equals: field)
+            .font(.system(size: 16))
+
+            Button {
+                showPassword.toggle()
+            } label: {
+                Image(systemName: showPassword ? "eye.slash" : "eye")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 15)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(red: 0.96, green: 0.98, blue: 0.97))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(
+                    focused.wrappedValue == field
+                    ? AppTheme.accentGreen.opacity(0.55)
+                    : Color.black.opacity(0.05),
+                    lineWidth: 1
+                )
+        )
     }
 }
 

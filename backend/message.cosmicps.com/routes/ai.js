@@ -3,6 +3,9 @@ const router = express.Router();
 const { authenticate } = require('../middleware/auth');
 const { pool } = require('../config/database');
 const OpenAI = require('openai');
+const { pickCharacterAvatar } = require('../utils/characterAvatars');
+const { ensureDefaultVirtualCharacters } = require('../utils/defaultVirtualCharacters');
+const { parseBool01 } = require('../utils/helpers');
 
 /** 客户端语言：en / zh（与 iOS L10n.apiLanguageCode 对齐） */
 function resolveReplyLang(lang) {
@@ -35,10 +38,77 @@ function buildNaturalChatRules(lang) {
   ].join('\n');
 }
 
+const MEMORY_KEYWORD_RE = /(我叫|我喜欢|我住|我的名字|我是|my name|i like|i live)/i;
+
+function affinityLevelFromScore(score) {
+  const s = Math.max(0, parseInt(score, 10) || 0);
+  return Math.min(6, Math.floor(s / 20) + 1);
+}
+
+function affinityLabel(level) {
+  const labels = ['初识', '熟悉', '亲近', '信赖', '知己', '羁绊'];
+  const idx = Math.max(0, Math.min(labels.length - 1, (parseInt(level, 10) || 1) - 1));
+  return labels[idx];
+}
+
+async function bumpAffinity(userId, sessionId, characterId) {
+  await pool.execute(
+    `INSERT INTO ai_affinity (user_id, session_id, character_id, score, level, updated_at)
+     VALUES (?, ?, ?, 1, 1, NOW())
+     ON DUPLICATE KEY UPDATE
+       score = score + 1,
+       level = LEAST(6, FLOOR((score + 1) / 20) + 1),
+       character_id = COALESCE(VALUES(character_id), character_id),
+       updated_at = NOW()`,
+    [userId, sessionId, characterId || null]
+  );
+}
+
+async function maybeExtractMemory(userId, characterId, userMessage, sourceMessageId) {
+  if (!characterId || !userMessage || typeof userMessage !== 'string') return;
+  const text = userMessage.trim();
+  if (text.length < 4 || text.length > 500) return;
+  if (!MEMORY_KEYWORD_RE.test(text)) return;
+
+  const [existing] = await pool.execute(
+    `SELECT id, content FROM ai_character_memories
+     WHERE user_id = ? AND character_id = ?
+     ORDER BY created_at DESC
+     LIMIT 50`,
+    [userId, characterId]
+  );
+  const normalized = text.toLowerCase().replace(/\s+/g, '');
+  const dup = existing.some((row) => {
+    const c = String(row.content || '').toLowerCase().replace(/\s+/g, '');
+    return c === normalized || c.includes(normalized) || normalized.includes(c);
+  });
+  if (dup) return;
+
+  await pool.execute(
+    `INSERT INTO ai_character_memories (user_id, character_id, content, source_message_id, importance)
+     VALUES (?, ?, ?, ?, 2)`,
+    [userId, characterId, text.slice(0, 500), sourceMessageId || null]
+  );
+}
+
+async function loadLongTermMemories(userId, characterId, limit = 20) {
+  if (!characterId) return [];
+  const [rows] = await pool.execute(
+    `SELECT content FROM ai_character_memories
+     WHERE user_id = ? AND character_id = ?
+     ORDER BY importance DESC, created_at DESC
+     LIMIT ${parseInt(limit, 10) || 20}`,
+    [userId, characterId]
+  );
+  return rows.map((r) => r.content).filter(Boolean);
+}
+
 function resolveAIProvider() {
   const v = (process.env.AI_PROVIDER || 'openai').toString().trim().toLowerCase();
   // 兼容旧值/同义词
   if (v === 'dashscope' || v === 'aliyun' || v === 'alibaba' || v === 'qwen') return 'qwen';
+  if (v === 'kimi' || v === 'moonshot') return 'kimi';
+  if (v === 'deepseek') return 'deepseek';
   if (v === 'openai') return 'openai';
   if (v === 'openai_compatible' || v === 'openai-compatible') return 'openai_compatible';
   return v;
@@ -57,7 +127,28 @@ function getProviderConfig() {
     };
   }
 
-  // OpenAI-compatible：允许用户指定 baseURL + key（适配 DeepSeek / Moonshot / 等）
+  // Kimi / 月之暗面（OpenAI-compatible）
+  if (provider === 'kimi') {
+    return {
+      provider,
+      baseURL: (process.env.MOONSHOT_BASE_URL || process.env.OPENAI_BASE_URL || 'https://api.moonshot.cn/v1').toString().trim(),
+      apiKey: (process.env.MOONSHOT_API_KEY || process.env.OPENAI_API_KEY || '').toString().trim(),
+      // 短聊够用；上下文更长可改 moonshot-v1-32k / kimi-k2.5 等
+      defaultChatModel: 'moonshot-v1-8k'
+    };
+  }
+
+  // DeepSeek（OpenAI-compatible）
+  if (provider === 'deepseek') {
+    return {
+      provider,
+      baseURL: (process.env.DEEPSEEK_BASE_URL || process.env.OPENAI_BASE_URL || 'https://api.deepseek.com').toString().trim(),
+      apiKey: (process.env.DEEPSEEK_API_KEY || process.env.OPENAI_API_KEY || '').toString().trim(),
+      defaultChatModel: 'deepseek-chat'
+    };
+  }
+
+  // OpenAI-compatible：允许用户指定 baseURL + key（适配其他兼容服务）
   if (provider === 'openai_compatible') {
     return {
       provider,
@@ -82,12 +173,48 @@ function getModels(defaultChatModel) {
   return { chatModel, analysisModel };
 }
 
+/** Kimi K2 系列：默认会开 thinking，聊天场景关闭以显著提速 */
+function isKimiThinkingModel(provider, model) {
+  const m = String(model || '').toLowerCase();
+  return provider === 'kimi' || m.startsWith('kimi-k2') || m.startsWith('kimi-latest');
+}
+
+function getChatSamplingParams(provider, model) {
+  if (isKimiThinkingModel(provider, model)) {
+    // Instant 模式：temperature 固定 0.6；thinking disabled
+    return {
+      temperature: 0.6,
+      max_tokens: 360,
+      thinking: { type: 'disabled' }
+    };
+  }
+  return { temperature: 0.7, max_tokens: 500 };
+}
+
+function getAnalysisSamplingParams(provider, model) {
+  if (isKimiThinkingModel(provider, model)) {
+    return {
+      temperature: 0.6,
+      max_tokens: 280,
+      thinking: { type: 'disabled' }
+    };
+  }
+  return { temperature: 0.3, max_tokens: 300 };
+}
+
+function extractAssistantText(completion) {
+  const msg = completion?.choices?.[0]?.message;
+  if (!msg) return '';
+  return String(msg.content || '').trim();
+}
+
 function createLLMClient() {
   const cfg = getProviderConfig();
   if (!cfg.apiKey) {
-    const hint = cfg.provider === 'qwen'
-      ? '缺少 DASHSCOPE_API_KEY'
-      : '缺少 OPENAI_API_KEY';
+    let hint = '缺少 OPENAI_API_KEY';
+    if (cfg.provider === 'qwen') hint = '缺少 DASHSCOPE_API_KEY';
+    else if (cfg.provider === 'kimi') hint = '缺少 MOONSHOT_API_KEY（或 OPENAI_API_KEY）';
+    else if (cfg.provider === 'deepseek') hint = '缺少 DEEPSEEK_API_KEY（或 OPENAI_API_KEY）';
     const err = new Error(`[AI] LLM 配置错误：${hint}`);
     err.code = 'AI_CONFIG_MISSING_KEY';
     throw err;
@@ -115,17 +242,32 @@ router.get('/config-check', authenticate, (req, res) => {
 // 创建虚拟角色
 router.post('/virtual-characters', authenticate, async (req, res) => {
   try {
-    const { name, avatar_url, personality, background_story } = req.body;
+    const { name, avatar_url, personality, background_story, avatar_style } = req.body;
 
     if (!name) {
       return res.status(400).json({ error: '角色名称不能为空' });
+    }
+
+    let finalAvatar = (avatar_url && String(avatar_url).trim()) || null;
+    if (!finalAvatar) {
+      const [existing] = await pool.execute(
+        'SELECT avatar_url FROM virtual_characters WHERE user_id = ? AND avatar_url IS NOT NULL',
+        [req.user.id]
+      );
+      const usedUrls = existing.map((r) => r.avatar_url).filter(Boolean);
+      finalAvatar = pickCharacterAvatar({
+        name,
+        personality,
+        avatarStyle: avatar_style,
+        usedUrls
+      });
     }
 
     const [result] = await pool.execute(
       `INSERT INTO virtual_characters 
        (user_id, name, avatar_url, personality, background_story) 
        VALUES (?, ?, ?, ?, ?)`,
-      [req.user.id, name, avatar_url || null, personality || null, background_story || null]
+      [req.user.id, name, finalAvatar, personality || null, background_story || null]
     );
 
     const [characters] = await pool.execute(
@@ -143,15 +285,79 @@ router.post('/virtual-characters', authenticate, async (req, res) => {
 // 获取用户的虚拟角色列表
 router.get('/virtual-characters', authenticate, async (req, res) => {
   try {
+    // 新用户 / 尚无角色：自动发放默认推荐 AI
+    await ensureDefaultVirtualCharacters(req.user.id);
+
     const [characters] = await pool.execute(
-      'SELECT * FROM virtual_characters WHERE user_id = ? ORDER BY created_at DESC',
+      'SELECT * FROM virtual_characters WHERE user_id = ? ORDER BY created_at ASC, id ASC',
       [req.user.id]
     );
+
+    // 给旧角色补齐头像（无头像时自动分配且不与已有重复）
+    const usedUrls = new Set(characters.map((c) => c.avatar_url).filter(Boolean));
+    for (const c of characters) {
+      if (c.avatar_url) continue;
+      const picked = pickCharacterAvatar({
+        name: c.name,
+        personality: c.personality,
+        avatarStyle: 'auto',
+        usedUrls
+      });
+      if (!picked) continue;
+      await pool.execute(
+        'UPDATE virtual_characters SET avatar_url = ? WHERE id = ? AND user_id = ?',
+        [picked, c.id, req.user.id]
+      );
+      c.avatar_url = picked;
+      usedUrls.add(picked);
+    }
 
     res.json({ characters });
   } catch (error) {
     console.error('获取虚拟角色列表错误:', error);
     res.status(500).json({ error: '获取虚拟角色列表失败' });
+  }
+});
+
+// 获取单个虚拟角色
+router.get('/virtual-characters/:characterId', authenticate, async (req, res) => {
+  try {
+    const characterId = parseInt(req.params.characterId, 10);
+    if (!Number.isFinite(characterId)) {
+      return res.status(400).json({ error: '无效的角色 ID' });
+    }
+    const [rows] = await pool.execute(
+      'SELECT * FROM virtual_characters WHERE id = ? AND user_id = ? LIMIT 1',
+      [characterId, req.user.id]
+    );
+    if (rows.length === 0) {
+      return res.status(404).json({ error: '角色不存在' });
+    }
+    let character = rows[0];
+    if (!character.avatar_url) {
+      const [existing] = await pool.execute(
+        'SELECT avatar_url FROM virtual_characters WHERE user_id = ? AND avatar_url IS NOT NULL',
+        [req.user.id]
+      );
+      const usedUrls = existing.map((r) => r.avatar_url).filter(Boolean);
+      const picked = pickCharacterAvatar({
+        name: character.name,
+        personality: character.personality,
+        avatarStyle: 'auto',
+        usedUrls
+      });
+      if (picked) {
+        await pool.execute(
+          'UPDATE virtual_characters SET avatar_url = ? WHERE id = ? AND user_id = ?',
+          [picked, character.id, req.user.id]
+        );
+        character = { ...character, avatar_url: picked };
+      }
+    }
+    res.json({ character });
+  } catch (error) {
+    console.error('获取虚拟角色错误:', error);
+    res.status(500).json({ error: '获取虚拟角色失败' });
   }
 });
 
@@ -358,6 +564,9 @@ router.post('/generate-reply', authenticate, async (req, res) => {
         let out = existingAi[0];
         out.is_ai_generated = Boolean(out.is_ai_generated);
         out.is_recalled = Boolean(out.is_recalled);
+        // 幂等字段 reply_to_message_id 仅服务端使用；对客户端隐藏引用展示，与真人聊天气泡一致
+        out.reply_to_content = null;
+        out.reply_to_sender_name = null;
         if (out.sender_avatar && out.sender_avatar.startsWith('/')) {
           const protocol = req.protocol;
           const host = req.get('host');
@@ -437,14 +646,14 @@ router.post('/generate-reply', authenticate, async (req, res) => {
       }
     }
 
-    // 获取当前 AI 会话历史（用于上下文）
+    // 获取当前 AI 会话历史（用于上下文；控制条数以降低延迟）
     const [sessionMessages] = await pool.execute(`
       SELECT m.content, m.is_ai_generated, u.nickname as sender_name, u.id as sender_id
       FROM messages m
       LEFT JOIN users u ON m.sender_id = u.id
       WHERE m.session_id = ?
       ORDER BY m.created_at DESC
-      LIMIT 50
+      LIMIT 20
     `, [session_id]);
 
     // 构建提示词
@@ -454,8 +663,8 @@ router.post('/generate-reply', authenticate, async (req, res) => {
 
     if (session.chat_type === 'virtual' && session.character_name) {
       systemPrompt = replyLang === 'en'
-        ? `You are ${session.character_name}.`
-        : `你是${session.character_name}。`;
+        ? `You are ${session.character_name}. Fully stay in character in a private chat with the user. Speak like a real person texting on WeChat: short, vivid, emotional, and eager to continue the conversation. Never break character or sound like an assistant.`
+        : `你是${session.character_name}。请完全沉浸人设，与用户进行私聊。说话要像真人在微信里聊天：短句、有情绪、会接话、让人想继续聊。不要跳出角色，不要像客服或助手。`;
       if (session.personality) {
         systemPrompt += replyLang === 'en'
           ? ` Your personality: ${session.personality}.`
@@ -465,6 +674,14 @@ router.post('/generate-reply', authenticate, async (req, res) => {
         systemPrompt += replyLang === 'en'
           ? ` Your background: ${session.background_story}.`
           : `你的背景故事：${session.background_story}。`;
+      }
+      // 长期记忆（库表）
+      const longTerm = await loadLongTermMemories(req.user.id, session.virtual_character_id, 20);
+      if (longTerm.length > 0) {
+        const memoryBlock = longTerm.join(replyLang === 'en' ? '; ' : '；').slice(0, 800);
+        systemPrompt += replyLang === 'en'
+          ? `\nLong-term facts you know about the user: ${memoryBlock}. Use them naturally; do not list them.`
+          : `\n你对用户的长期记忆：${memoryBlock}。请在对话中自然运用，不要逐条罗列。`;
       }
       // 轻量记忆：提取用户近期发言，让角色记住说过的事
       const userMemories = sessionMessages
@@ -543,11 +760,10 @@ ${otherUserMessages.substring(0, 2000)}
                     { role: 'system', content: '你是一个专业的聊天风格分析助手。' },
                     { role: 'user', content: analysisPrompt }
                   ],
-                  temperature: 0.3,
-                  max_tokens: 300
+                  ...getAnalysisSamplingParams(cfg.provider, ANALYSIS_MODEL)
                 });
 
-                styleAnalysis = analysisCompletion.choices[0].message.content;
+                styleAnalysis = extractAssistantText(analysisCompletion);
                 // 写入缓存（不强制字段完整，只存 style_analysis）
                 await pool.execute(
                   `INSERT INTO user_chat_styles (user_id, analyzed_by_user_id, session_id, style_analysis, created_at)
@@ -592,14 +808,14 @@ ${styleAnalysis}
     // 构建消息历史
     let conversationHistory = [];
 
-    // 续聊：进入时“同步最近 50 条真实聊天记录”作为上下文（仅在 AI 续聊会话历史较少时使用，避免每次都全量拼接）
+    // 续聊：同步最近真实聊天记录作为上下文（条数控制以降低延迟）
     if (session.chat_type === 'ai_continue' && realSessionIdForContext && aiContinueTargetUserId && sessionMessages.length < 10) {
       const [realMsgs] = await pool.execute(
         `SELECT sender_id, content
          FROM messages
          WHERE session_id = ? AND (is_ai_generated IS NULL OR is_ai_generated = FALSE)
          ORDER BY created_at DESC
-         LIMIT 50`,
+         LIMIT 24`,
         [realSessionIdForContext]
       );
 
@@ -638,12 +854,11 @@ ${styleAnalysis}
         { role: 'system', content: systemPrompt },
         ...conversationHistory
       ],
-      temperature: 0.7,
-      max_tokens: 500
+      ...getChatSamplingParams(cfg.provider, CHAT_MODEL)
     });
 
-    const aiReply = completion?.choices?.[0]?.message?.content;
-    if (!aiReply || !String(aiReply).trim()) {
+    const aiReply = extractAssistantText(completion);
+    if (!aiReply) {
       await refundAICharge();
       return res.status(502).json({ error: 'AI 未返回有效内容，请重试', code: 'AI_EMPTY_REPLY' });
     }
@@ -658,6 +873,21 @@ ${styleAnalysis}
 
     // AI 回复已成功入库，本次扣费已结算（后续步骤失败不再退费）
     aiCharge = { type: null };
+
+    // 虚拟角色：亲密度 + 记忆提取
+    if (session.chat_type === 'virtual' && session.virtual_character_id) {
+      try {
+        await bumpAffinity(req.user.id, session_id, session.virtual_character_id);
+        await maybeExtractMemory(
+          req.user.id,
+          session.virtual_character_id,
+          message,
+          replyToId || null
+        );
+      } catch (affErr) {
+        console.warn('[AI] affinity/memory update failed:', affErr.message);
+      }
+    }
 
     // 更新会话最后消息时间
     await pool.execute(
@@ -684,6 +914,9 @@ ${styleAnalysis}
     if (outMsg) {
       outMsg.is_ai_generated = Boolean(outMsg.is_ai_generated);
       outMsg.is_recalled = Boolean(outMsg.is_recalled);
+      // AI 自动回复的 reply_to 仅用于幂等，不在客户端展示引用块
+      outMsg.reply_to_content = null;
+      outMsg.reply_to_sender_name = null;
       if (outMsg.sender_avatar && outMsg.sender_avatar.startsWith('/')) {
         const protocol = req.protocol;
         const host = req.get('host');
@@ -718,6 +951,230 @@ ${styleAnalysis}
       return res.status(500).json({ error: 'AI配置错误：请检查 API Key' });
     }
     res.status(500).json({ error: '生成AI回复失败（上游模型服务不可用或网络异常）' });
+  }
+});
+
+// 长期记忆列表
+router.get('/virtual-characters/:characterId/memories', authenticate, async (req, res) => {
+  try {
+    const characterId = parseInt(req.params.characterId, 10);
+    if (!Number.isFinite(characterId)) {
+      return res.status(400).json({ error: '无效的角色 ID' });
+    }
+    const [owned] = await pool.execute(
+      'SELECT id FROM virtual_characters WHERE id = ? AND user_id = ?',
+      [characterId, req.user.id]
+    );
+    if (!owned.length) {
+      return res.status(404).json({ error: '角色不存在' });
+    }
+    const [memories] = await pool.execute(
+      `SELECT id, content, source_message_id, importance, created_at
+       FROM ai_character_memories
+       WHERE user_id = ? AND character_id = ?
+       ORDER BY importance DESC, created_at DESC
+       LIMIT 100`,
+      [req.user.id, characterId]
+    );
+    res.json({ memories });
+  } catch (error) {
+    console.error('获取记忆错误:', error);
+    res.status(500).json({ error: '获取记忆失败' });
+  }
+});
+
+// 删除一条记忆
+router.delete('/virtual-characters/:characterId/memories/:memoryId', authenticate, async (req, res) => {
+  try {
+    const characterId = parseInt(req.params.characterId, 10);
+    const memoryId = parseInt(req.params.memoryId, 10);
+    if (!Number.isFinite(characterId) || !Number.isFinite(memoryId)) {
+      return res.status(400).json({ error: '无效的参数' });
+    }
+    const [result] = await pool.execute(
+      `DELETE FROM ai_character_memories
+       WHERE id = ? AND user_id = ? AND character_id = ?`,
+      [memoryId, req.user.id, characterId]
+    );
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ error: '记忆不存在' });
+    }
+    res.json({ success: true });
+  } catch (error) {
+    console.error('删除记忆错误:', error);
+    res.status(500).json({ error: '删除记忆失败' });
+  }
+});
+
+// 主动问候设置
+router.get('/virtual-characters/:characterId/proactive', authenticate, async (req, res) => {
+  try {
+    const characterId = parseInt(req.params.characterId, 10);
+    if (!Number.isFinite(characterId)) {
+      return res.status(400).json({ error: '无效的角色 ID' });
+    }
+    const [owned] = await pool.execute(
+      'SELECT id FROM virtual_characters WHERE id = ? AND user_id = ?',
+      [characterId, req.user.id]
+    );
+    if (!owned.length) {
+      return res.status(404).json({ error: '角色不存在' });
+    }
+    const [rows] = await pool.execute(
+      `SELECT enabled, morning_enabled, evening_enabled, last_sent_at
+       FROM ai_proactive_settings WHERE user_id = ? AND character_id = ?`,
+      [req.user.id, characterId]
+    );
+    const settings = rows[0] || {
+      enabled: 0,
+      morning_enabled: 1,
+      evening_enabled: 1,
+      last_sent_at: null,
+    };
+    res.json({
+      settings: {
+        enabled: Boolean(Number(settings.enabled)),
+        morning_enabled: Boolean(Number(settings.morning_enabled)),
+        evening_enabled: Boolean(Number(settings.evening_enabled)),
+        last_sent_at: settings.last_sent_at,
+      },
+    });
+  } catch (error) {
+    console.error('获取主动问候设置错误:', error);
+    res.status(500).json({ error: '获取设置失败' });
+  }
+});
+
+router.put('/virtual-characters/:characterId/proactive', authenticate, async (req, res) => {
+  try {
+    const characterId = parseInt(req.params.characterId, 10);
+    if (!Number.isFinite(characterId)) {
+      return res.status(400).json({ error: '无效的角色 ID' });
+    }
+    const [owned] = await pool.execute(
+      'SELECT id FROM virtual_characters WHERE id = ? AND user_id = ?',
+      [characterId, req.user.id]
+    );
+    if (!owned.length) {
+      return res.status(404).json({ error: '角色不存在' });
+    }
+
+    const enabled = req.body?.enabled;
+    const morning = req.body?.morning_enabled;
+    const evening = req.body?.evening_enabled;
+
+    const [existing] = await pool.execute(
+      `SELECT enabled, morning_enabled, evening_enabled FROM ai_proactive_settings
+       WHERE user_id = ? AND character_id = ?`,
+      [req.user.id, characterId]
+    );
+    const cur = existing[0] || { enabled: 0, morning_enabled: 1, evening_enabled: 1 };
+
+    let nextEnabled = Number(cur.enabled);
+    let nextMorning = Number(cur.morning_enabled);
+    let nextEvening = Number(cur.evening_enabled);
+
+    if (enabled !== undefined) {
+      const parsed = parseBool01(enabled);
+      if (parsed === null) {
+        return res.status(400).json({ error: '无效的 enabled 值' });
+      }
+      nextEnabled = parsed;
+    }
+    if (morning !== undefined) {
+      const parsed = parseBool01(morning);
+      if (parsed === null) {
+        return res.status(400).json({ error: '无效的 morning_enabled 值' });
+      }
+      nextMorning = parsed;
+    }
+    if (evening !== undefined) {
+      const parsed = parseBool01(evening);
+      if (parsed === null) {
+        return res.status(400).json({ error: '无效的 evening_enabled 值' });
+      }
+      nextEvening = parsed;
+    }
+
+    await pool.execute(
+      `INSERT INTO ai_proactive_settings
+         (user_id, character_id, enabled, morning_enabled, evening_enabled)
+       VALUES (?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         enabled = VALUES(enabled),
+         morning_enabled = VALUES(morning_enabled),
+         evening_enabled = VALUES(evening_enabled)`,
+      [req.user.id, characterId, nextEnabled, nextMorning, nextEvening]
+    );
+
+    res.json({
+      settings: {
+        enabled: Boolean(nextEnabled),
+        morning_enabled: Boolean(nextMorning),
+        evening_enabled: Boolean(nextEvening),
+      },
+    });
+  } catch (error) {
+    console.error('更新主动问候设置错误:', error);
+    res.status(500).json({ error: '更新设置失败' });
+  }
+});
+
+// 亲密度
+router.get('/virtual-characters/:characterId/affinity', authenticate, async (req, res) => {
+  try {
+    const characterId = parseInt(req.params.characterId, 10);
+    if (!Number.isFinite(characterId)) {
+      return res.status(400).json({ error: '无效的角色 ID' });
+    }
+    const [owned] = await pool.execute(
+      'SELECT id FROM virtual_characters WHERE id = ? AND user_id = ?',
+      [characterId, req.user.id]
+    );
+    if (!owned.length) {
+      return res.status(404).json({ error: '角色不存在' });
+    }
+
+    const [sessions] = await pool.execute(
+      `SELECT id FROM chat_sessions
+       WHERE user_id = ? AND chat_type = 'virtual' AND virtual_character_id = ?
+       ORDER BY last_message_at DESC, id DESC
+       LIMIT 1`,
+      [req.user.id, characterId]
+    );
+
+    let score = 0;
+    let level = 1;
+    if (sessions.length) {
+      const [rows] = await pool.execute(
+        `SELECT score, level FROM ai_affinity WHERE user_id = ? AND session_id = ?`,
+        [req.user.id, sessions[0].id]
+      );
+      if (rows.length) {
+        score = parseInt(rows[0].score, 10) || 0;
+        level = parseInt(rows[0].level, 10) || affinityLevelFromScore(score);
+      }
+    } else {
+      const [byChar] = await pool.execute(
+        `SELECT score, level FROM ai_affinity
+         WHERE user_id = ? AND character_id = ?
+         ORDER BY updated_at DESC LIMIT 1`,
+        [req.user.id, characterId]
+      );
+      if (byChar.length) {
+        score = parseInt(byChar[0].score, 10) || 0;
+        level = parseInt(byChar[0].level, 10) || affinityLevelFromScore(score);
+      }
+    }
+
+    res.json({
+      score,
+      level,
+      label: affinityLabel(level),
+    });
+  } catch (error) {
+    console.error('获取亲密度错误:', error);
+    res.status(500).json({ error: '获取亲密度失败' });
   }
 });
 

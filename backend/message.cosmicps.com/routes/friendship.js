@@ -57,6 +57,67 @@ router.get('/deleted', authenticate, async (req, res) => {
   }
 });
 
+// 查询与某用户的好友关系状态（用于动态页点头像加好友）
+router.get('/status/:userId', authenticate, async (req, res) => {
+  try {
+    const targetId = parseInt(req.params.userId, 10);
+    if (!Number.isFinite(targetId) || targetId < 1) {
+      return res.status(400).json({ error: '无效的用户ID' });
+    }
+    if (targetId === req.user.id) {
+      return res.json({ is_self: true, status: 'self', can_request: false });
+    }
+
+    const [blocked] = await pool.execute(
+      `SELECT user_id FROM friendships
+       WHERE ((user_id = ? AND friend_id = ?) OR (user_id = ? AND friend_id = ?))
+         AND status = 'blocked' LIMIT 1`,
+      [req.user.id, targetId, targetId, req.user.id]
+    );
+    if (blocked.length > 0) {
+      const iBlocked = Number(blocked[0].user_id) === req.user.id;
+      return res.json({
+        is_self: false,
+        status: 'blocked',
+        direction: iBlocked ? 'outgoing' : 'incoming',
+        can_request: false,
+      });
+    }
+
+    const [accepted] = await pool.execute(
+      `SELECT 1 FROM friendships
+       WHERE user_id = ? AND friend_id = ? AND status = 'accepted' LIMIT 1`,
+      [req.user.id, targetId]
+    );
+    if (accepted.length > 0) {
+      return res.json({ is_self: false, status: 'accepted', can_request: false });
+    }
+
+    const [outgoing] = await pool.execute(
+      `SELECT 1 FROM friendships
+       WHERE user_id = ? AND friend_id = ? AND status = 'pending' LIMIT 1`,
+      [req.user.id, targetId]
+    );
+    if (outgoing.length > 0) {
+      return res.json({ is_self: false, status: 'pending_outgoing', can_request: false });
+    }
+
+    const [incoming] = await pool.execute(
+      `SELECT 1 FROM friendships
+       WHERE user_id = ? AND friend_id = ? AND status = 'pending' LIMIT 1`,
+      [targetId, req.user.id]
+    );
+    if (incoming.length > 0) {
+      return res.json({ is_self: false, status: 'pending_incoming', can_request: false });
+    }
+
+    return res.json({ is_self: false, status: 'none', can_request: true });
+  } catch (error) {
+    console.error('获取好友关系状态错误:', error);
+    res.status(500).json({ error: '获取好友关系状态失败' });
+  }
+});
+
 // 添加好友/发送好友请求
 router.post('/request', authenticate, async (req, res) => {
   try {
@@ -112,7 +173,7 @@ router.post('/request', authenticate, async (req, res) => {
     // 推送：给被请求方发 APNs（锁屏/后台弹窗，与聊天消息同一通道）
     try {
       const [[target]] = await pool.execute(
-        'SELECT apns_device_token FROM users WHERE id = ?',
+        'SELECT apns_device_token, apns_env, apns_bundle_id FROM users WHERE id = ?',
         [friendId]
       );
       const deviceToken = target?.apns_device_token;
@@ -126,6 +187,8 @@ router.post('/request', authenticate, async (req, res) => {
           requester_id: req.user.id,
           requester_nickname: requesterName,
         },
+        apnsEnv: target?.apns_env,
+        bundleId: target?.apns_bundle_id,
       });
       if (pushResult.ok) {
         console.log('📡 [Friendship] ✅ 好友请求 APNs 已发送至 user', friendId);
@@ -295,7 +358,7 @@ router.post('/accept/:friendId', authenticate, async (req, res) => {
     // 推送：通知添加方（friendId）「XXX 已通过你的好友请求」
     try {
       const [[target]] = await pool.execute(
-        'SELECT apns_device_token FROM users WHERE id = ?',
+        'SELECT apns_device_token, apns_env, apns_bundle_id FROM users WHERE id = ?',
         [friendId]
       );
       const deviceToken = target?.apns_device_token;
@@ -311,6 +374,8 @@ router.post('/accept/:friendId', authenticate, async (req, res) => {
           accepterId: req.user.id,
           accepter_nickname: accepterName,
         },
+        apnsEnv: target?.apns_env,
+        bundleId: target?.apns_bundle_id,
       });
       if (pushResult.ok) {
         console.log('📡 [Friendship] ✅ 好友通过 APNs 已发送至 user', friendId);
